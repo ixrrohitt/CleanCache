@@ -17,7 +17,10 @@ Clears the cache of **all apps on a non-rooted phone**. No Shizuku, no root, no 
 3. (Recommended) Allow **Usage access** so cache sizes can be shown and verified.
 4. Tap **Clean Now** and don't touch the screen while Settings flips through the apps. **Stop** cancels at any time.
 
-If Android blocks opening Settings from the background, enable *Display over other apps* for Cache Cleaner.
+Works on Android 5.0+ (API 21) and every CPU type (pure Kotlin, no native code).
+
+Install tips: uninstall any older Cache Cleaner first (older builds used a different signing key). If Play Protect says
+"blocked", tap *More details -> Install anyway*.
 
 ## Known limits
 - Works with stock-style Settings (Pixel, Samsung, Motorola, OnePlus, Realme/Oppo with a direct "Clear cache" button).

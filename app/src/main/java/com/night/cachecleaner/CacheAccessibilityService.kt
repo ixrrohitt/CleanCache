@@ -110,7 +110,7 @@ class CacheAccessibilityService : AccessibilityService() {
                 if (strikes >= 3) {
                     abort = when (outcome) {
                         Outcome.Blocked ->
-                            "Android blocked opening Settings from the background. Allow \"Display over other apps\" for Cache Cleaner and try again."
+                            "Android blocked opening Settings from the background. Keep the screen on, stay in the app until it starts, and try again."
                         Outcome.NeedsConfirm ->
                             "This phone asks for confirmation before clearing cache. For safety the app never taps confirm buttons."
                         else ->
