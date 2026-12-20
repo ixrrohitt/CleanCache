@@ -2,13 +2,10 @@ package com.night.cachecleaner
 
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -38,9 +35,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -53,6 +52,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -66,8 +66,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 // ---------- palette (Soft UI) ----------
@@ -80,9 +82,14 @@ private val Muted = Color(0xFF7D879C)
 private val Accent1 = Color(0xFF6C7BFF)
 private val Accent2 = Color(0xFF8B5CF6)
 private val Good = Color(0xFF2FBF8F)
+private val Warn = Color(0xFFE89B0C)
 private val Bad = Color(0xFFE5566D)
 
+private const val GITHUB = "https://github.com/ixrrohitt"
+private const val CLEAN_LIMIT = 5L shl 20 // below 5 MB left counts as "all clean"
+
 enum class Phase { Idle, Cleaning, Done }
+enum class Tone { Good, Warn, Bad }
 
 fun fmtSize(bytes: Long): String {
     val v = if (bytes < 0) 0L else bytes
@@ -94,6 +101,7 @@ fun fmtSize(bytes: Long): String {
     }
 }
 
+/** Soft card with shadow. Use only for a handful of big elements (shadows are costly in long lists). */
 private fun Modifier.soft(radius: Dp = 24.dp, elevation: Dp = 12.dp, fill: Color = Surface): Modifier {
     val shape = RoundedCornerShape(radius)
     return this
@@ -101,6 +109,15 @@ private fun Modifier.soft(radius: Dp = 24.dp, elevation: Dp = 12.dp, fill: Color
         .clip(shape)
         .background(fill)
         .border(1.dp, Brush.linearGradient(listOf(Color.White, Color(0x22FFFFFF))), shape)
+}
+
+/** Cheap flat card for list rows: no shadow, so scrolling stays smooth. */
+private fun Modifier.flat(radius: Dp = 20.dp): Modifier {
+    val shape = RoundedCornerShape(radius)
+    return this
+        .clip(shape)
+        .background(Surface)
+        .border(1.dp, Color.White.copy(alpha = 0.85f), shape)
 }
 
 // ---------- root ----------
@@ -117,16 +134,29 @@ fun App(tick: Int) {
     var loading by remember { mutableStateOf(true) }
     var phase by remember { mutableStateOf(Phase.Idle) }
     var freed by remember { mutableLongStateOf(0L) }
+    var remaining by remember { mutableLongStateOf(0L) }
+    var status by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
-    var messageOk by remember { mutableStateOf(true) }
+    var tone by remember { mutableStateOf(Tone.Good) }
+    var shell by remember { mutableStateOf("checking") }
 
-    LaunchedEffect(tick, usage) {
+    // Reload the app list only when usage access changes (not on every resume).
+    LaunchedEffect(usage) {
         loading = true
         apps = loadApps(ctx, usage)
         loading = false
     }
 
+    // Prove that Shizuku really works, not just that the permission exists.
+    LaunchedEffect(shizuku, tick) {
+        shell = if (shizuku == Cleaner.ShizukuState.Ready) {
+            shell = "checking"
+            Cleaner.verifyShizuku(ctx)
+        } else "none"
+    }
+
     val needOnboarding = Build.VERSION.SDK_INT >= 26 && !usage && !skipped
+    val shizukuOk = shizuku == Cleaner.ShizukuState.Ready && shell != "failed"
 
     Box(
         Modifier
@@ -138,12 +168,11 @@ fun App(tick: Int) {
             PermissionScreen(
                 usage = usage,
                 shizuku = shizuku,
+                shizukuOk = shizukuOk,
                 onUsage = { Cleaner.openUsageSettings(ctx) },
                 onShizuku = {
-                    when (shizuku) {
-                        Cleaner.ShizukuState.NoPermission -> Cleaner.requestShizuku()
-                        else -> Cleaner.openShizukuSite(ctx)
-                    }
+                    if (shizuku == Cleaner.ShizukuState.NoPermission) Cleaner.requestShizuku()
+                    else Cleaner.openShizuku(ctx)
                 },
                 onContinue = { skipped = true }
             )
@@ -153,32 +182,70 @@ fun App(tick: Int) {
                 apps = apps,
                 loading = loading,
                 freed = freed,
+                remaining = remaining,
+                status = status,
                 message = message,
-                messageOk = messageOk,
+                tone = tone,
                 usage = usage,
+                shizuku = shizuku,
+                shell = shell,
+                onGithub = { Cleaner.openUrl(ctx, GITHUB) },
                 onUsage = { Cleaner.openUsageSettings(ctx) },
+                onShizuku = {
+                    when (shizuku) {
+                        Cleaner.ShizukuState.NoPermission -> Cleaner.requestShizuku()
+                        Cleaner.ShizukuState.NotRunning -> Cleaner.openShizuku(ctx)
+                        else -> {}
+                    }
+                },
                 onClean = {
                     if (phase != Phase.Cleaning) {
                         phase = Phase.Cleaning
                         message = null
+                        status = "Starting..."
                         scope.launch {
                             val t0 = System.currentTimeMillis()
-                            val cacheBefore = apps.sumOf { it.cacheBytes.coerceAtLeast(0L) }
-                            val r = Cleaner.clean(ctx)
-                            val fresh = loadApps(ctx, usage)
-                            val cacheAfter = fresh.sumOf { it.cacheBytes.coerceAtLeast(0L) }
+                            val known = usage && Build.VERSION.SDK_INT >= 26
+                            val before = apps.sumOf { it.cacheBytes.coerceAtLeast(0L) }
+
+                            val r = Cleaner.clean(ctx, apps.map { it.pkg }) { status = it }
+
+                            status = "Verifying..."
+                            val fresh = if (apps.isEmpty()) loadApps(ctx, usage) else refreshSizes(ctx, apps)
+                            val after = fresh.sumOf { it.cacheBytes.coerceAtLeast(0L) }
+
                             val elapsed = System.currentTimeMillis() - t0
                             if (elapsed < 1500) delay(1500 - elapsed)
                             apps = fresh
-                            if (r.ok) {
-                                freed = maxOf(r.freedBytes, cacheBefore - cacheAfter).coerceAtLeast(0L)
-                                message = "Cleaned using ${r.method} method"
-                                messageOk = true
-                                phase = Phase.Done
-                            } else {
+
+                            if (!r.ok) {
                                 message = r.message
-                                messageOk = false
+                                tone = Tone.Bad
                                 phase = Phase.Idle
+                            } else {
+                                val cleared = if (known) (before - after).coerceAtLeast(0L) else r.freedBytes
+                                freed = cleared
+                                remaining = if (known) after else 0L
+                                when {
+                                    !known -> {
+                                        message = r.message + "Cleaned using ${r.method}. Allow usage access to verify the result."
+                                        tone = Tone.Warn
+                                    }
+                                    after <= CLEAN_LIMIT -> {
+                                        message = r.message + "Verified: only ${fmtSize(after)} cache left."
+                                        tone = Tone.Good
+                                    }
+                                    r.method == "Shizuku" -> {
+                                        message = r.message + "Cleared ${fmtSize(cleared)}. ${fmtSize(after)} came back or is locked by running apps."
+                                        tone = Tone.Warn
+                                    }
+                                    else -> {
+                                        message = r.message + "Android only let a normal app clear ${fmtSize(cleared)}. " +
+                                            "It blocks clearing other apps' cache, so turn on Shizuku for a full clean."
+                                        tone = Tone.Warn
+                                    }
+                                }
+                                phase = Phase.Done
                             }
                         }
                     }
@@ -193,6 +260,7 @@ fun App(tick: Int) {
 private fun PermissionScreen(
     usage: Boolean,
     shizuku: Cleaner.ShizukuState,
+    shizukuOk: Boolean,
     onUsage: () -> Unit,
     onShizuku: () -> Unit,
     onContinue: () -> Unit
@@ -219,20 +287,22 @@ private fun PermissionScreen(
 
         PermissionCard(
             title = "Usage access",
-            desc = "Needed to read each app's cache size. Open the list, pick Cache Cleaner and turn it on.",
+            desc = "Needed to read each app's cache size and to verify the clean. Open the list, pick Cache Cleaner and turn it on.",
             granted = usage,
             button = "Allow usage access",
             onClick = onUsage
         )
         PermissionCard(
-            title = "Shizuku (optional)",
+            title = "Shizuku (recommended)",
             desc = when (shizuku) {
-                Cleaner.ShizukuState.Ready -> "Connected. Deepest clean is enabled."
+                Cleaner.ShizukuState.Ready -> if (shizukuOk) "Connected and verified. Full cleaning is enabled."
+                else "Permission given but Shizuku is not responding. Restart Shizuku."
                 Cleaner.ShizukuState.NoPermission -> "Shizuku is running. Allow Cache Cleaner to use it."
-                Cleaner.ShizukuState.NotRunning -> "Install and start Shizuku for the most complete cleaning."
+                Cleaner.ShizukuState.NotRunning ->
+                    "Android blocks normal apps from clearing other apps' cache. Shizuku lets this app do it for real. Open Shizuku and tap Start."
             },
-            granted = shizuku == Cleaner.ShizukuState.Ready,
-            button = if (shizuku == Cleaner.ShizukuState.NoPermission) "Allow Shizuku" else "Get Shizuku",
+            granted = shizukuOk,
+            button = if (shizuku == Cleaner.ShizukuState.NoPermission) "Allow Shizuku" else "Open Shizuku",
             onClick = onShizuku
         )
 
@@ -252,7 +322,12 @@ private fun PermissionCard(title: String, desc: String, granted: Boolean, button
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink, modifier = Modifier.weight(1f))
-            if (granted) Text("✓ Allowed", color = Good, fontWeight = FontWeight.SemiBold)
+            Text(
+                if (granted) "✓ Allowed" else "✗ Not allowed",
+                color = if (granted) Good else Bad,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp
+            )
         }
         Spacer(Modifier.height(6.dp))
         Text(desc, color = Muted, fontSize = 14.sp)
@@ -270,21 +345,27 @@ private fun MainScreen(
     apps: List<AppItem>,
     loading: Boolean,
     freed: Long,
+    remaining: Long,
+    status: String,
     message: String?,
-    messageOk: Boolean,
+    tone: Tone,
     usage: Boolean,
+    shizuku: Cleaner.ShizukuState,
+    shell: String,
+    onGithub: () -> Unit,
     onUsage: () -> Unit,
+    onShizuku: () -> Unit,
     onClean: () -> Unit
 ) {
-    val total = apps.sumOf { it.cacheBytes.coerceAtLeast(0L) }
-    val maxCache = apps.maxOfOrNull { it.cacheBytes } ?: 0L
+    val total = remember(apps) { apps.sumOf { it.cacheBytes.coerceAtLeast(0L) } }
+    val maxCache = remember(apps) { apps.maxOfOrNull { it.cacheBytes } ?: 0L }
 
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        item {
+        item(key = "header", contentType = "header") {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -292,13 +373,31 @@ private fun MainScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Logo(40.dp)
-                Spacer(Modifier.width(12.dp))
-                Text("Cache Cleaner", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "Cache Cleaner",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Ink,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "@ixrrohitt",
+                    color = Accent2,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Accent2.copy(alpha = 0.10f))
+                        .clickable { onGithub() }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                )
             }
         }
-        item {
-            Spacer(Modifier.height(12.dp))
-            Gauge(phase, total, freed)
+        item(key = "gauge", contentType = "gauge") {
+            Spacer(Modifier.height(4.dp))
+            Gauge(phase, total, freed, remaining, status, loading)
             Spacer(Modifier.height(28.dp))
             SoftButton(
                 text = when (phase) {
@@ -311,78 +410,144 @@ private fun MainScreen(
             )
             Spacer(Modifier.height(16.dp))
         }
-        item {
+        item(key = "message", contentType = "message") {
             AnimatedVisibility(visible = message != null) {
-                MessageCard(message ?: "", messageOk)
+                MessageCard(message ?: "", tone)
             }
         }
-        if (!usage && Build.VERSION.SDK_INT >= 26) {
-            item {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 6.dp)
-                        .soft(20.dp, 6.dp)
-                        .clickable { onUsage() }
-                        .padding(16.dp)
-                ) {
-                    Text("Allow usage access", fontWeight = FontWeight.Bold, color = Accent2)
-                    Text("Tap to see each app's cache size.", color = Muted, fontSize = 13.sp)
-                }
-            }
+        item(key = "status", contentType = "status") {
+            StatusRow(usage, shizuku, shell, onUsage, onShizuku)
         }
-        item {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Apps", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink, modifier = Modifier.weight(1f))
+        if (shizuku != Cleaner.ShizukuState.Ready) {
+            item(key = "hint", contentType = "hint") {
                 Text(
-                    if (loading) "Scanning..." else "${apps.size} apps",
+                    "Android doesn't let normal apps clear other apps' cache. For a real full clean: open Shizuku, " +
+                        "tap Start (Wireless debugging), then allow Cache Cleaner.",
                     color = Muted,
-                    fontSize = 14.sp
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 8.dp)
                 )
             }
         }
-        items(apps, key = { it.pkg }) { AppRow(it, maxCache) }
+        item(key = "apps-title", contentType = "title") {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Apps", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink, modifier = Modifier.weight(1f))
+                Text(if (loading) "Scanning..." else "${apps.size} apps", color = Muted, fontSize = 14.sp)
+            }
+        }
+        items(apps, key = { it.pkg }, contentType = { "app" }) { AppRow(it, maxCache) }
     }
 }
 
 @Composable
-private fun MessageCard(text: String, ok: Boolean) {
+private fun StatusRow(
+    usage: Boolean,
+    shizuku: Cleaner.ShizukuState,
+    shell: String,
+    onUsage: () -> Unit,
+    onShizuku: () -> Unit
+) {
+    val shizukuReady = shizuku == Cleaner.ShizukuState.Ready && shell != "failed"
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        StatusChip(
+            modifier = Modifier.weight(1f),
+            label = "Usage access",
+            value = if (Build.VERSION.SDK_INT < 26) "Not needed" else if (usage) "Granted" else "Tap to allow",
+            ok = usage,
+            onClick = { if (!usage) onUsage() }
+        )
+        StatusChip(
+            modifier = Modifier.weight(1f),
+            label = "Shizuku",
+            value = when {
+                shizuku == Cleaner.ShizukuState.NotRunning -> "Not running"
+                shizuku == Cleaner.ShizukuState.NoPermission -> "Tap to allow"
+                shell == "checking" -> "Checking..."
+                shell == "failed" -> "Not responding"
+                else -> "Ready ($shell)"
+            },
+            ok = shizukuReady,
+            onClick = onShizuku
+        )
+    }
+}
+
+@Composable
+private fun StatusChip(modifier: Modifier, label: String, value: String, ok: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier
+            .flat(16.dp)
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(if (ok) Good else Bad)
+        )
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(label, color = Muted, fontSize = 11.sp)
+            Text(value, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun MessageCard(text: String, tone: Tone) {
     Text(
         text,
-        color = if (ok) Good else Bad,
+        color = when (tone) {
+            Tone.Good -> Good
+            Tone.Warn -> Warn
+            Tone.Bad -> Bad
+        },
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         textAlign = TextAlign.Center,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 6.dp)
-            .soft(20.dp, 6.dp)
+            .flat()
             .padding(16.dp)
     )
 }
 
 @Composable
 private fun AppRow(item: AppItem, maxCache: Long) {
-    val target = if (item.cacheBytes <= 0 || maxCache <= 0) 0f
+    val ctx = LocalContext.current
+    val frac = if (item.cacheBytes <= 0 || maxCache <= 0) 0f
     else (item.cacheBytes.toFloat() / maxCache).coerceIn(0.03f, 1f)
-    val frac by animateFloatAsState(target, tween(800, easing = FastOutSlowInEasing), label = "bar")
+
+    // Icons load lazily and are cached, so the list stays smooth.
+    val icon by produceState<ImageBitmap?>(IconCache.peek(item.pkg), item.pkg) {
+        if (value == null) value = withContext(Dispatchers.Default) { IconCache.load(ctx, item.pkg) }
+    }
 
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 6.dp)
-            .soft(20.dp, 6.dp)
+            .padding(horizontal = 20.dp, vertical = 5.dp)
+            .flat()
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        val icon = item.icon
-        if (icon != null) {
-            Image(icon, null, Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)))
+        val bmp = icon
+        if (bmp != null) {
+            Image(bmp, null, Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)))
         } else {
             Box(Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(Track))
         }
@@ -423,38 +588,58 @@ private fun AppRow(item: AppItem, maxCache: Long) {
 
 // ---------- gauge ----------
 @Composable
-private fun Gauge(phase: Phase, totalBytes: Long, freed: Long) {
-    // Arc is a visual scale: 1 GB of cache = full ring.
-    val target = if (phase == Phase.Done) 0.03f
-    else (totalBytes.toFloat() / 1.0e9f).coerceIn(0.04f, 1f)
-    val progress by animateFloatAsState(target, tween(1100, easing = FastOutSlowInEasing), label = "progress")
-    val shown by animateFloatAsState(
+private fun Gauge(
+    phase: Phase,
+    totalBytes: Long,
+    freed: Long,
+    remaining: Long,
+    status: String,
+    loading: Boolean
+) {
+    val clean = remaining <= CLEAN_LIMIT
+    // Ring is a visual scale: 1 GB = full circle.
+    val ringBytes = if (phase == Phase.Done) remaining else totalBytes
+    val progress = animateFloatAsState(
+        (ringBytes.toFloat() / 1.0e9f).coerceIn(0.03f, 1f),
+        tween(1100, easing = FastOutSlowInEasing),
+        label = "progress"
+    )
+    val shown = animateFloatAsState(
         if (phase == Phase.Done) freed.toFloat() else totalBytes.toFloat(),
         tween(900, easing = FastOutSlowInEasing),
         label = "shown"
     )
 
-    val inf = rememberInfiniteTransition(label = "inf")
-    val spin by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
-        label = "spin"
-    )
-    val pulse by inf.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.04f,
-        animationSpec = infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "pulse"
-    )
-    val scale = if (phase == Phase.Cleaning) pulse else 1f
+    // Animations run only while cleaning, so the idle screen draws no frames.
+    val spin = remember { Animatable(0f) }
+    val pulse = remember { Animatable(1f) }
+    LaunchedEffect(phase) {
+        if (phase == Phase.Cleaning) {
+            launch {
+                while (true) {
+                    spin.snapTo(0f)
+                    spin.animateTo(360f, tween(1100, easing = LinearEasing))
+                }
+            }
+            launch {
+                while (true) {
+                    pulse.animateTo(1.04f, tween(450, easing = FastOutSlowInEasing))
+                    pulse.animateTo(1f, tween(450, easing = FastOutSlowInEasing))
+                }
+            }
+        } else {
+            spin.snapTo(0f)
+            pulse.snapTo(1f)
+        }
+    }
 
     Box(
         Modifier
             .size(260.dp)
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val s = pulse.value
+                scaleX = s
+                scaleY = s
             }
             .soft(130.dp, 18.dp),
         contentAlignment = Alignment.Center
@@ -468,7 +653,7 @@ private fun Gauge(phase: Phase, totalBytes: Long, freed: Long) {
             drawArc(Track, 0f, 360f, false, topLeft, arcSize, style = style)
 
             if (phase == Phase.Cleaning) {
-                rotate(spin) {
+                rotate(spin.value) {
                     drawArc(
                         brush = Brush.sweepGradient(
                             0f to Accent1.copy(alpha = 0f),
@@ -484,13 +669,13 @@ private fun Gauge(phase: Phase, totalBytes: Long, freed: Long) {
                     )
                 }
             } else {
-                val brush = if (phase == Phase.Done) SolidColor(Good)
+                val brush = if (phase == Phase.Done) SolidColor(if (clean) Good else Warn)
                 else Brush.sweepGradient(listOf(Accent1, Accent2, Accent1))
                 rotate(-90f) {
                     drawArc(
                         brush = brush,
                         startAngle = 0f,
-                        sweepAngle = 360f * progress,
+                        sweepAngle = 360f * progress.value,
                         useCenter = false,
                         topLeft = topLeft,
                         size = arcSize,
@@ -499,24 +684,41 @@ private fun Gauge(phase: Phase, totalBytes: Long, freed: Long) {
                 }
             }
         }
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                when (phase) {
-                    Phase.Idle -> "CACHE FOUND"
-                    Phase.Cleaning -> "CLEANING..."
-                    Phase.Done -> "FREED"
-                },
-                color = Muted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.5.sp
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(fmtSize(shown.toLong()), color = Ink, fontSize = 34.sp, fontWeight = FontWeight.Bold)
-            if (phase == Phase.Done) {
-                Spacer(Modifier.height(4.dp))
+        GaugeCenter(phase, shown, remaining, clean, status, loading)
+    }
+}
+
+@Composable
+private fun GaugeCenter(
+    phase: Phase,
+    shown: State<Float>,
+    remaining: Long,
+    clean: Boolean,
+    status: String,
+    loading: Boolean
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            when (phase) {
+                Phase.Idle -> if (loading) "SCANNING..." else "CACHE FOUND"
+                Phase.Cleaning -> "CLEANING..."
+                Phase.Done -> "FREED"
+            },
+            color = Muted,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.5.sp
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(fmtSize(shown.value.toLong()), color = Ink, fontSize = 34.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        when (phase) {
+            Phase.Cleaning -> Text(status, color = Muted, fontSize = 12.sp, maxLines = 1)
+            Phase.Done -> if (clean)
                 Text("✓ All clean", color = Good, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            }
+            else
+                Text("${fmtSize(remaining)} left", color = Warn, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            else -> {}
         }
     }
 }
@@ -527,7 +729,7 @@ private fun Logo(size: Dp) {
     Box(
         Modifier
             .size(size)
-            .shadow(10.dp, CircleShape, ambientColor = Accent1.copy(alpha = 0.4f), spotColor = Accent2.copy(alpha = 0.5f))
+            .shadow(8.dp, CircleShape, ambientColor = Accent1.copy(alpha = 0.4f), spotColor = Accent2.copy(alpha = 0.5f))
             .clip(CircleShape)
             .background(Brush.linearGradient(listOf(Accent1, Accent2))),
         contentAlignment = Alignment.Center
@@ -546,14 +748,14 @@ private fun SoftButton(
 ) {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.95f else 1f, label = "btn")
+    val scale = animateFloatAsState(if (pressed) 0.95f else 1f, label = "btn")
     val shape = RoundedCornerShape(32.dp)
 
     Box(
         modifier
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                scaleX = scale.value
+                scaleY = scale.value
             }
             .shadow(
                 if (enabled) 14.dp else 2.dp,

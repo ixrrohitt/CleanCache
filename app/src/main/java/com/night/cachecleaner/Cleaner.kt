@@ -38,8 +38,44 @@ object Cleaner {
     enum class ShizukuState { NotRunning, NoPermission, Ready }
 
     private var service: IUserService? = null
+    private val SAFE_PKG = Regex("^[A-Za-z0-9._]+$")
 
     fun freeBytes(): Long = StatFs(Environment.getDataDirectory().path).availableBytes
+
+    // ---------- links / settings ----------
+
+    fun openUrl(ctx: Context, url: String) {
+        try {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun openUsageSettings(ctx: Context) {
+        try {
+            ctx.startActivity(
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            try {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** Opens the Shizuku app if installed, otherwise its download page. */
+    fun openShizuku(ctx: Context) {
+        val launch = ctx.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+        if (launch != null) {
+            ctx.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } else {
+            openUrl(ctx, "https://shizuku.rikka.app/download/")
+        }
+    }
 
     // ---------- permissions ----------
 
@@ -53,26 +89,6 @@ object Cleaner {
             ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName)
         }
         return mode == AppOpsManager.MODE_ALLOWED
-    }
-
-    fun openUsageSettings(ctx: Context) {
-        try {
-            ctx.startActivity(
-                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        } catch (e: Exception) {
-            ctx.startActivity(
-                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
-
-    fun openShizukuSite(ctx: Context) {
-        ctx.startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
     }
 
     fun shizukuState(): ShizukuState = try {
@@ -90,10 +106,15 @@ object Cleaner {
         }
     }
 
+    fun resetService() {
+        service = null
+    }
+
     // ---------- Shizuku ----------
 
     private suspend fun getService(ctx: Context): IUserService {
-        service?.let { return it }
+        service?.takeIf { it.asBinder().pingBinder() }?.let { return it }
+        service = null
         val args = Shizuku.UserServiceArgs(
             ComponentName(ctx.packageName, UserService::class.java.name)
         ).daemon(false).processNameSuffix("cache").debuggable(false).version(1)
@@ -116,11 +137,21 @@ object Cleaner {
         }
     }
 
-    private suspend fun trimWithShizuku(ctx: Context) {
-        getService(ctx).exec("pm trim-caches 999999999999")
+    /** Runs `id` through Shizuku to prove it really gives shell access. Returns "shell", "root" or "failed". */
+    suspend fun verifyShizuku(ctx: Context): String = withContext(Dispatchers.IO) {
+        try {
+            val out = getService(ctx).exec("id")
+            when {
+                out.contains("uid=0(") -> "root"
+                out.contains("uid=2000(") -> "shell"
+                else -> "failed"
+            }
+        } catch (e: Throwable) {
+            "failed"
+        }
     }
 
-    // ---------- StorageManager (Android 8+) ----------
+    // ---------- StorageManager (weak fallback, Android 8+) ----------
 
     @RequiresApi(26)
     private fun trimWithStorageManager(ctx: Context) {
@@ -133,7 +164,6 @@ object Cleaner {
         var lastError: IOException? = null
 
         for (attempt in 0 until 8) {
-            // Asking for less than free space evicts nothing.
             if (target <= free + (1L shl 20)) {
                 lastError?.let { throw it }
                 return
@@ -143,7 +173,6 @@ object Cleaner {
                 return
             } catch (e: IOException) {
                 lastError = e
-                // Message looks like: "Failed to allocate X because only Y allocatable"
                 val only = Regex("only (\\d+) allocatable")
                     .find(e.message ?: "")?.groupValues?.get(1)?.toLongOrNull()
                 target = if (only != null && only < target) only - 4096 else target / 2
@@ -161,49 +190,62 @@ object Cleaner {
 
     // ---------- entry point ----------
 
-    suspend fun clean(ctx: Context): Result = withContext(Dispatchers.IO) {
-        val before = freeBytes()
-        clearOwnCache(ctx)
-        var method = ""
-        var shizukuError: String? = null
+    suspend fun clean(ctx: Context, pkgs: List<String>, onStatus: (String) -> Unit): Result =
+        withContext(Dispatchers.IO) {
+            val before = freeBytes()
+            clearOwnCache(ctx)
+            var method = ""
+            var note = ""
 
-        if (shizukuState() == ShizukuState.Ready) {
-            try {
-                trimWithShizuku(ctx)
-                method = "Shizuku"
-            } catch (e: Throwable) {
-                shizukuError = e.message
-            }
-        }
-
-        if (method.isEmpty()) {
-            if (Build.VERSION.SDK_INT >= 26) {
+            if (shizukuState() == ShizukuState.Ready) {
                 try {
-                    trimWithStorageManager(ctx)
-                    method = "System"
+                    val s = getService(ctx)
+                    onStatus("Trimming all caches...")
+                    s.exec("pm trim-caches 999999999999")
+
+                    // Second pass: anything still holding cache gets cleared app by app.
+                    if (hasUsageAccess(ctx)) {
+                        val targets = pkgs.filter { SAFE_PKG.matches(it) && cacheBytesOf(ctx, it) > 200 * 1024 }
+                        val chunks = targets.chunked(6)
+                        for ((i, chunk) in chunks.withIndex()) {
+                            onStatus("Clearing apps ${minOf((i + 1) * 6, targets.size)}/${targets.size}")
+                            s.exec(
+                                "for p in ${chunk.joinToString(" ")}; do " +
+                                    "pm clear --cache-only \$p >/dev/null 2>&1 & done; wait"
+                            )
+                        }
+                    }
+                    method = "Shizuku"
                 } catch (e: Throwable) {
-                    return@withContext Result(
-                        false,
-                        "Could not clear cache: ${e.javaClass.simpleName}: ${e.message}" +
-                            (shizukuError?.let { "\nShizuku also failed: $it" } ?: "")
-                    )
+                    resetService()
+                    note = "Shizuku failed (${e.message ?: e.javaClass.simpleName}). "
                 }
-            } else {
-                try {
-                    ctx.startActivity(
-                        Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                } catch (_: Exception) {
-                }
-                return@withContext Result(
-                    false,
-                    "Android 7.x needs Shizuku for one-tap cleaning. Opened Storage settings instead."
-                )
             }
-        }
 
-        delay(600)
-        val freed = (freeBytes() - before).coerceAtLeast(0L)
-        Result(true, "", freed, method)
-    }
+            if (method.isEmpty()) {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    onStatus("Asking Android to free space...")
+                    try {
+                        trimWithStorageManager(ctx)
+                        method = "System"
+                    } catch (e: Throwable) {
+                        return@withContext Result(
+                            false,
+                            "${note}System method failed: ${e.javaClass.simpleName}: ${e.message}"
+                        )
+                    }
+                } else {
+                    try {
+                        ctx.startActivity(
+                            Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    } catch (_: Exception) {
+                    }
+                    return@withContext Result(false, "${note}Android 7.x needs Shizuku for cleaning. Opened Storage settings.")
+                }
+            }
+
+            delay(400)
+            Result(true, note, (freeBytes() - before).coerceAtLeast(0L), method)
+        }
 }
