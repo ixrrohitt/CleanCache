@@ -1,16 +1,20 @@
 package com.night.cachecleaner
 
+import android.app.AppOpsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.os.Process
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.Settings
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -19,30 +23,74 @@ import kotlinx.coroutines.withTimeout
 import rikka.shizuku.Shizuku
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import kotlin.coroutines.resume
 
 object Cleaner {
 
+    data class Result(
+        val ok: Boolean,
+        val message: String,
+        val freedBytes: Long = 0L,
+        val method: String = ""
+    )
+
+    enum class ShizukuState { NotRunning, NoPermission, Ready }
+
     private var service: IUserService? = null
 
-    private fun freeBytes(): Long =
-        StatFs(Environment.getDataDirectory().path).availableBytes
+    fun freeBytes(): Long = StatFs(Environment.getDataDirectory().path).availableBytes
 
-    private fun fmt(bytes: Long): String {
-        val b = if (bytes < 0) 0 else bytes
-        return "%.1f MB".format(b / 1024.0 / 1024.0)
+    // ---------- permissions ----------
+
+    @Suppress("DEPRECATION")
+    fun hasUsageAccess(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 26) return true
+        val ops = ctx.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        val mode = if (Build.VERSION.SDK_INT >= 29) {
+            ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName)
+        } else {
+            ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName)
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
     }
 
-    // ---------- Shizuku (Method 2) ----------
+    fun openUsageSettings(ctx: Context) {
+        try {
+            ctx.startActivity(
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            ctx.startActivity(
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
 
-    /** 0 = not running, 1 = running but no permission, 2 = ready */
-    private fun shizukuState(): Int = try {
-        if (!Shizuku.pingBinder()) 0
-        else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) 2
-        else 1
+    fun openShizukuSite(ctx: Context) {
+        ctx.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
+    fun shizukuState(): ShizukuState = try {
+        if (!Shizuku.pingBinder()) ShizukuState.NotRunning
+        else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) ShizukuState.Ready
+        else ShizukuState.NoPermission
     } catch (e: Throwable) {
-        0
+        ShizukuState.NotRunning
     }
+
+    fun requestShizuku() {
+        try {
+            Shizuku.requestPermission(100)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ---------- Shizuku ----------
 
     private suspend fun getService(ctx: Context): IUserService {
         service?.let { return it }
@@ -69,63 +117,93 @@ object Cleaner {
     }
 
     private suspend fun trimWithShizuku(ctx: Context) {
-        val s = getService(ctx)
-        s.exec("pm trim-caches 999999999999")
+        getService(ctx).exec("pm trim-caches 999999999999")
     }
 
-    // ---------- StorageManager (Method 1, Android 8+) ----------
+    // ---------- StorageManager (Android 8+) ----------
 
+    @RequiresApi(26)
     private fun trimWithStorageManager(ctx: Context) {
-        if (Build.VERSION.SDK_INT < 26) throw UnsupportedOperationException("Needs Android 8+")
         val sm = ctx.getSystemService(StorageManager::class.java)
-        val dir = ctx.cacheDir
+        val dir = ctx.cacheDir.apply { mkdirs() }
         val uuid = sm.getUuidForPath(dir)
-        val allocatable = sm.getAllocatableBytes(uuid)
+        val free = freeBytes()
+        var target = sm.getAllocatableBytes(uuid)
         val tmp = File(dir, "trim.tmp")
-        try {
-            FileOutputStream(tmp).use { out ->
-                sm.allocateBytes(out.fd, allocatable)
+        var lastError: IOException? = null
+
+        for (attempt in 0 until 8) {
+            // Asking for less than free space evicts nothing.
+            if (target <= free + (1L shl 20)) {
+                lastError?.let { throw it }
+                return
             }
-        } finally {
-            tmp.delete()
+            try {
+                FileOutputStream(tmp).use { out -> sm.allocateBytes(out.fd, target) }
+                return
+            } catch (e: IOException) {
+                lastError = e
+                // Message looks like: "Failed to allocate X because only Y allocatable"
+                val only = Regex("only (\\d+) allocatable")
+                    .find(e.message ?: "")?.groupValues?.get(1)?.toLongOrNull()
+                target = if (only != null && only < target) only - 4096 else target / 2
+            } finally {
+                tmp.delete()
+            }
         }
+        throw lastError ?: IOException("allocation failed")
     }
 
-    // ---------- Entry point ----------
+    private fun clearOwnCache(ctx: Context) {
+        ctx.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+        ctx.externalCacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+    }
 
-    suspend fun clean(ctx: Context): String = withContext(Dispatchers.IO) {
+    // ---------- entry point ----------
+
+    suspend fun clean(ctx: Context): Result = withContext(Dispatchers.IO) {
         val before = freeBytes()
-        var method: String
-        var note = ""
+        clearOwnCache(ctx)
+        var method = ""
+        var shizukuError: String? = null
 
-        val state = shizukuState()
-        if (state == 1) {
-            try { Shizuku.requestPermission(100) } catch (_: Throwable) {}
-            note = "\nShizuku detected - grant permission, then tap Clean again for the deepest clean."
-        }
-
-        try {
-            if (state == 2) {
+        if (shizukuState() == ShizukuState.Ready) {
+            try {
                 trimWithShizuku(ctx)
-                method = "Shizuku (pm trim-caches)"
-            } else if (Build.VERSION.SDK_INT >= 26) {
-                trimWithStorageManager(ctx)
-                method = "StorageManager"
-            } else {
-                openStorageSettings(ctx)
-                return@withContext "Android 7 or older: opened system Storage settings.\nInstall Shizuku for one-tap cleaning."
+                method = "Shizuku"
+            } catch (e: Throwable) {
+                shizukuError = e.message
             }
-        } catch (e: Throwable) {
-            return@withContext "Failed: ${e.javaClass.simpleName}: ${e.message}$note"
         }
 
-        delay(500)
-        val freed = freeBytes() - before
-        "Done via $method\nFreed: ${fmt(freed)}$note"
-    }
+        if (method.isEmpty()) {
+            if (Build.VERSION.SDK_INT >= 26) {
+                try {
+                    trimWithStorageManager(ctx)
+                    method = "System"
+                } catch (e: Throwable) {
+                    return@withContext Result(
+                        false,
+                        "Could not clear cache: ${e.javaClass.simpleName}: ${e.message}" +
+                            (shizukuError?.let { "\nShizuku also failed: $it" } ?: "")
+                    )
+                }
+            } else {
+                try {
+                    ctx.startActivity(
+                        Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                } catch (_: Exception) {
+                }
+                return@withContext Result(
+                    false,
+                    "Android 7.x needs Shizuku for one-tap cleaning. Opened Storage settings instead."
+                )
+            }
+        }
 
-    private fun openStorageSettings(ctx: Context) {
-        val i = Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        ctx.startActivity(i)
+        delay(600)
+        val freed = (freeBytes() - before).coerceAtLeast(0L)
+        Result(true, "", freed, method)
     }
 }
