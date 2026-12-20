@@ -50,12 +50,12 @@ suspend fun loadApps(ctx: Context, withSizes: Boolean): List<AppItem> = coroutin
 
     val items = installed.map { ai ->
         async(Dispatchers.IO) {
-            if (pm.getLaunchIntentForPackage(ai.packageName) == null) null
-            else {
-                val cache = if (ssm != null && Build.VERSION.SDK_INT >= 26)
-                    queryCache(ssm, pm, ai.packageName) else -1L
-                AppItem(ai.packageName, ai.loadLabel(pm).toString(), cache)
-            }
+            val launchable = pm.getLaunchIntentForPackage(ai.packageName) != null
+            val cache = if (ssm != null && Build.VERSION.SDK_INT >= 26)
+                queryCache(ssm, pm, ai.packageName) else -1L
+            // Apps without a launcher icon (Play services, WebView, system apps...) are listed only if they hold cache.
+            if (!launchable && cache <= 0L) null
+            else AppItem(ai.packageName, ai.loadLabel(pm).toString(), cache)
         }
     }.awaitAll().filterNotNull()
 

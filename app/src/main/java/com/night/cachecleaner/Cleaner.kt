@@ -28,7 +28,7 @@ object Cleaner {
     )
 
     private val SAFE_PKG = Regex("^[A-Za-z0-9._]+$")
-    private const val MIN_CACHE = 200L * 1024 // skip apps with less than 200 KB cache
+    private const val RETRY_MIN = 512L * 1024 // apps still above this after pass 1 get a second pass
 
     fun freeBytes(): Long = StatFs(Environment.getDataDirectory().path).availableBytes
 
@@ -142,16 +142,26 @@ object Cleaner {
                 if (svc == null) {
                     note += "Accessibility service is not connected yet. Switch it off and on again in Settings. "
                 } else {
-                    // Re-measure after pass 1 so only apps that still hold cache are visited.
+                    // Every app that still holds any cache (unknown size = try anyway).
                     val targets = pkgs.filter {
-                        it != app.packageName && SAFE_PKG.matches(it) &&
-                            cacheBytesOf(app, it).let { c -> c < 0 || c > MIN_CACHE }
+                        it != app.packageName && SAFE_PKG.matches(it) && cacheBytesOf(app, it) != 0L
                     }
                     if (targets.isNotEmpty()) {
-                        val s = svc.clearCaches(targets) { i, total, name ->
+                        val s1 = svc.clearCaches(targets) { i, total, name ->
                             onStatus("Clearing ${i + 1}/$total: $name")
                         }
-                        note += s.describe()
+                        note += s1.describe()
+
+                        // Second pass: anything still holding cache (running apps rewrite some).
+                        if (s1.abort == null) {
+                            val left = targets.filter { cacheBytesOf(app, it) > RETRY_MIN }
+                            if (left.isNotEmpty()) {
+                                val s2 = svc.clearCaches(left) { i, total, name ->
+                                    onStatus("Second pass ${i + 1}/$total: $name")
+                                }
+                                note += "Second pass: ${s2.describe()}"
+                            }
+                        }
                     }
                     methods += "Accessibility"
                 }

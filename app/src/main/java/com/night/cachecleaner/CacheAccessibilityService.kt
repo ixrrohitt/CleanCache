@@ -56,11 +56,22 @@ class CacheAccessibilityService : AccessibilityService() {
 
     // ---------- public API ----------
 
-    data class Summary(val cleared: Int, val empty: Int, val failed: Int, val abort: String?) {
+    data class Summary(
+        val cleared: Int,
+        val empty: Int,
+        val failed: Int,
+        val abort: String?,
+        val failedNames: List<String> = emptyList()
+    ) {
         fun describe(): String = buildString {
             append("Cleared $cleared app${if (cleared == 1) "" else "s"}")
             if (empty > 0) append(", $empty had nothing to clear")
-            if (failed > 0) append(", $failed could not be cleaned")
+            if (failed > 0) {
+                append(", $failed could not be cleaned")
+                if (failedNames.isNotEmpty()) {
+                    append(" (${failedNames.take(4).joinToString()}${if (failedNames.size > 4) "..." else ""})")
+                }
+            }
             append(". ")
             if (abort != null) append("$abort ")
         }
@@ -82,6 +93,7 @@ class CacheAccessibilityService : AccessibilityService() {
         var strikes = 0
         var lastFail: Outcome? = null
         var abort: String? = null
+        val failedNames = ArrayList<String>()
 
         Toast.makeText(applicationContext, "Cleaning... please don't touch the screen", Toast.LENGTH_LONG).show()
         try {
@@ -90,7 +102,8 @@ class CacheAccessibilityService : AccessibilityService() {
                     abort = "The accessibility service was turned off."
                     break
                 }
-                onProgress(i, pkgs.size, appName(pkg))
+                val name = appName(pkg)
+                onProgress(i, pkgs.size, name)
                 val outcome = clearOne(pkg, labels)
                 when (outcome) {
                     Outcome.Cleared -> {
@@ -103,11 +116,12 @@ class CacheAccessibilityService : AccessibilityService() {
                     }
                     else -> {
                         failed++
+                        failedNames += name
                         strikes = if (outcome == lastFail) strikes + 1 else 1
                         lastFail = outcome
                     }
                 }
-                if (strikes >= 3) {
+                if (strikes >= MAX_STRIKES) {
                     abort = when (outcome) {
                         Outcome.Blocked ->
                             "Android blocked opening Settings from the background. Keep the screen on, stay in the app until it starts, and try again."
@@ -122,7 +136,7 @@ class CacheAccessibilityService : AccessibilityService() {
         } finally {
             backToApp()
         }
-        Summary(cleared, empty, failed, abort)
+        Summary(cleared, empty, failed, abort, failedNames)
     }
 
     // ---------- one app ----------
@@ -159,6 +173,19 @@ class CacheAccessibilityService : AccessibilityService() {
                     if (confirmDialogShowing()) {
                         performGlobalAction(GLOBAL_ACTION_BACK) // dismiss, never confirm
                         return Outcome.NeedsConfirm
+                    }
+                    // Success = Settings greys the button out (cache is now 0). Tap once more if it stays enabled.
+                    val v0 = SystemClock.uptimeMillis()
+                    var retried = false
+                    while (SystemClock.uptimeMillis() - v0 < VERIFY_MS) {
+                        val r = rootInActiveWindow
+                        val b = if (r != null && r.packageName?.toString() == l.settingsPkg) findButton(r, l.clearCache) else null
+                        if (b == null || !b.isEnabled) return Outcome.Cleared
+                        if (!retried && SystemClock.uptimeMillis() - v0 > 800) {
+                            b.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            retried = true
+                        }
+                        delay(POLL_MS)
                     }
                     return Outcome.Cleared
                 }
@@ -330,13 +357,15 @@ class CacheAccessibilityService : AccessibilityService() {
             private set
 
         private const val POLL_MS = 120L
-        private const val STEP_TIMEOUT_MS = 9000L
+        private const val STEP_TIMEOUT_MS = 8000L
         private const val LAUNCH_TIMEOUT_MS = 3000L
         private const val CLICK_SETTLE_MS = 400L
         private const val DISABLED_GRACE_MS = 1300L
         private const val STORAGE_RETRY_MS = 1200L
         private const val SCROLL_GAP_MS = 700L
         private const val MAX_SCROLLS = 4
+        private const val MAX_STRIKES = 6
+        private const val VERIFY_MS = 2000L
 
         private val CLEAR_CACHE_FALLBACK = setOf(
             "clear cache", "कैश साफ़ करें", "कैश साफ करें", "कैश हटाएं", "कैश हटाएँ", "कैश मिटाएं",

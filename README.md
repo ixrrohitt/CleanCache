@@ -19,6 +19,10 @@ Clears the cache of **all apps on a non-rooted phone**. No Shizuku, no root, no 
 
 Works on Android 5.0+ (API 21) and every CPU type (pure Kotlin, no native code).
 
+Install (India etc.): Play Protect *enhanced fraud protection* blocks every browser/file-manager-installed app that declares an
+accessibility service ("App blocked to protect your device" / "App not installed"). Play Store -> profile -> Play Protect ->
+gear -> turn OFF "Scan apps with Play Protect", install, turn it back ON.
+
 Install tips: uninstall any older Cache Cleaner first (older builds used a different signing key). If Play Protect says
 "blocked", tap *More details -> Install anyway*.
 
