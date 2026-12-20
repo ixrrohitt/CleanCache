@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
@@ -146,8 +147,11 @@ class CacheAccessibilityService : AccessibilityService() {
 
         val end = SystemClock.uptimeMillis() + STEP_TIMEOUT_MS
         var storageClickedAt = 0L
+        var pageSince = SystemClock.uptimeMillis()
         var lastScrollAt = 0L
-        var scrolls = 0
+        var fwd = 0
+        var back = 0
+        var fwdDone = false
         var disabledSince = 0L
 
         while (SystemClock.uptimeMillis() < end) {
@@ -196,15 +200,26 @@ class CacheAccessibilityService : AccessibilityService() {
                 val entry = findButton(root, l.storage) ?: findStorageHeuristic(root)
                 if (entry != null && entry.isEnabled && entry.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     storageClickedAt = now
-                    delay(POLL_MS)
+                    // New page: reset scrolling state
+                    pageSince = now
+                    lastScrollAt = 0L
+                    fwd = 0
+                    back = 0
+                    fwdDone = false
+                    delay(POLL_MS * 2)
                     continue
                 }
             }
 
-            // 3) Nothing found yet: scroll the list down a little
-            if (scrolls < MAX_SCROLLS && now - lastScrollAt > SCROLL_GAP_MS && scrollForward(root)) {
-                scrolls++
+            // 3) Not found: the row/button is probably below the fold (high DPI / big font).
+            //    Lists only build visible rows, so scroll down page by page, then back up if needed.
+            if (now - pageSince > PAGE_SETTLE_MS && now - lastScrollAt > SCROLL_GAP_MS) {
                 lastScrollAt = now
+                if (!fwdDone && fwd < MAX_SCROLLS) {
+                    if (scrollPage(root, true)) fwd++ else fwdDone = true
+                } else if (back < MAX_SCROLLS) {
+                    if (scrollPage(root, false)) back++ else back = MAX_SCROLLS
+                }
             }
             delay(POLL_MS)
         }
@@ -300,18 +315,19 @@ class CacheAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** Clickable node whose text is EXACTLY one of [labels]. */
+    /** Clickable node whose text is EXACTLY one of [labels]. Visible matches win; off-screen ones are accepted too. */
     private fun findButton(root: AccessibilityNodeInfo, labels: Set<String>): AccessibilityNodeInfo? {
+        var offScreen: AccessibilityNodeInfo? = null
         for (label in labels) {
             val hits = root.findAccessibilityNodeInfosByText(label) ?: continue
             for (n in hits) {
-                if (textOf(n) == label && n.isVisibleToUser) {
-                    val btn = clickableAncestor(n)
-                    if (btn != null) return btn
-                }
+                if (textOf(n) != label) continue
+                val btn = clickableAncestor(n) ?: continue
+                if (n.isVisibleToUser) return btn
+                if (offScreen == null) offScreen = btn
             }
         }
-        return null
+        return offScreen
     }
 
     /** Last resort for ROMs with unusual wording: short, digit-free text that mentions storage. */
@@ -335,13 +351,32 @@ class CacheAccessibilityService : AccessibilityService() {
             DANGER_WORDS.none { t.contains(it) } &&
             t.none { it.isDigit() }
 
-    private fun scrollForward(n: AccessibilityNodeInfo?): Boolean {
-        if (n == null) return false
-        if (n.isScrollable && n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) return true
-        for (i in 0 until n.childCount) {
-            if (scrollForward(n.getChild(i))) return true
+    /** Scrolls the biggest scrollable view one page. False when it can't scroll any further in that direction. */
+    private fun scrollPage(root: AccessibilityNodeInfo, forward: Boolean): Boolean {
+        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        val node = biggestScrollable(root, action) ?: return false
+        return node.performAction(action)
+    }
+
+    private fun biggestScrollable(root: AccessibilityNodeInfo, action: Int): AccessibilityNodeInfo? {
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = -1L
+        val rect = Rect()
+
+        fun walk(n: AccessibilityNodeInfo?) {
+            if (n == null) return
+            if (n.isScrollable && n.actionList.any { it.id == action }) {
+                n.getBoundsInScreen(rect)
+                val area = rect.width().toLong() * rect.height().toLong()
+                if (area > bestArea) {
+                    bestArea = area
+                    best = n
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i))
         }
-        return false
+        walk(root)
+        return best
     }
 
     private fun confirmDialogShowing(): Boolean {
@@ -357,13 +392,14 @@ class CacheAccessibilityService : AccessibilityService() {
             private set
 
         private const val POLL_MS = 120L
-        private const val STEP_TIMEOUT_MS = 8000L
+        private const val STEP_TIMEOUT_MS = 12000L
         private const val LAUNCH_TIMEOUT_MS = 3000L
         private const val CLICK_SETTLE_MS = 400L
         private const val DISABLED_GRACE_MS = 1300L
         private const val STORAGE_RETRY_MS = 1200L
-        private const val SCROLL_GAP_MS = 700L
-        private const val MAX_SCROLLS = 4
+        private const val SCROLL_GAP_MS = 450L
+        private const val MAX_SCROLLS = 10
+        private const val PAGE_SETTLE_MS = 600L
         private const val MAX_STRIKES = 6
         private const val VERIFY_MS = 2000L
 

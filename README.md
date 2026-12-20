@@ -26,6 +26,10 @@ gear -> turn OFF "Scan apps with Play Protect", install, turn it back ON.
 Install tips: uninstall any older Cache Cleaner first (older builds used a different signing key). If Play Protect says
 "blocked", tap *More details -> Install anyway*.
 
+Pure system apps (Settings, SystemUI...) are skipped on purpose. Updated system apps with an icon (Chrome, YouTube, Gmail...)
+and all user-installed apps are cleaned. On high-DPI / large-font phones the service scrolls the Settings pages by itself
+until it finds "Storage" and "Clear cache".
+
 ## Known limits
 - Works with stock-style Settings (Pixel, Samsung, Motorola, OnePlus, Realme/Oppo with a direct "Clear cache" button).
   Phones that hide "Clear cache" behind a "Clear data" pop-up (e.g. MIUI/HyperOS) or ask to confirm are not supported,

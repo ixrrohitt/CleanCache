@@ -2,6 +2,7 @@ package com.night.cachecleaner
 
 import android.app.usage.StorageStatsManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
@@ -50,12 +51,18 @@ suspend fun loadApps(ctx: Context, withSizes: Boolean): List<AppItem> = coroutin
 
     val items = installed.map { ai ->
         async(Dispatchers.IO) {
+            val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val updatedSystem = (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
             val launchable = pm.getLaunchIntentForPackage(ai.packageName) != null
-            val cache = if (ssm != null && Build.VERSION.SDK_INT >= 26)
-                queryCache(ssm, pm, ai.packageName) else -1L
-            // Apps without a launcher icon (Play services, WebView, system apps...) are listed only if they hold cache.
-            if (!launchable && cache <= 0L) null
-            else AppItem(ai.packageName, ai.loadLabel(pm).toString(), cache)
+            // Pure system apps are skipped. Updated system apps with an icon (Chrome, YouTube, Gmail, Photos...)
+            // are kept because they do hold big caches.
+            if (isSystem && !(updatedSystem && launchable)) null
+            else {
+                val cache = if (ssm != null && Build.VERSION.SDK_INT >= 26)
+                    queryCache(ssm, pm, ai.packageName) else -1L
+                if (!launchable && cache <= 0L) null
+                else AppItem(ai.packageName, ai.loadLabel(pm).toString(), cache)
+            }
         }
     }.awaitAll().filterNotNull()
 
