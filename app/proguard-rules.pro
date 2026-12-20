@@ -1,8 +1,2 @@
-# Shizuku instantiates UserService by class name
--keep class com.night.cachecleaner.UserService { *; }
--keep class com.night.cachecleaner.IUserService { *; }
--keep class com.night.cachecleaner.IUserService$* { *; }
--keep class rikka.shizuku.** { *; }
--dontwarn rikka.**
--dontwarn moe.shizuku.**
--dontwarn android.**
+# Nothing special needed: the accessibility service is referenced from the manifest,
+# which R8 keeps automatically.

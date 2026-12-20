@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_description">Opens each app\'s Storage screen in Android Settings and taps \"Clear cache\" for you. It only taps that one button, never \"Clear data\" or \"Clear storage\", and it does not read or store anything.</string>
+</resources>

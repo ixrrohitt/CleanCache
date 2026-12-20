@@ -1,3 +1,28 @@
 # Cache Cleaner
-Clears all app caches. Uses Shizuku (`pm trim-caches`) when available, otherwise StorageManager.allocateBytes (Android 8+).
+
+Clears the cache of **all apps on a non-rooted phone**. No Shizuku, no root, no PC.
+
+## How it works
+1. **System pass (Android 8+)** - `StorageManager.allocateBytes` makes Android trim cached data to free space (fast, partial).
+2. **Accessibility pass** - the app's accessibility service opens *Settings -> App info -> Storage* for each app that still
+   holds cache and taps **Clear cache**. The service only ever taps a button whose text is exactly "Clear cache"
+   (and the "Storage" row leading to it). It never taps "Clear data / Clear storage" and never confirms a dialog.
+   Button labels are read from the Settings app's own string resources, so it works in any system language.
+3. **Verify** - with Usage access, cache sizes are re-measured and the real freed amount is shown.
+
+## Setup on the phone
+1. Install the APK, open the app.
+2. Turn on **Accessibility -> Cache Cleaner**.
+   Android 13+ (sideloaded APK): if the switch is greyed out, open *App info -> ⋮ -> Allow restricted settings*, then retry.
+3. (Recommended) Allow **Usage access** so cache sizes can be shown and verified.
+4. Tap **Clean Now** and don't touch the screen while Settings flips through the apps. **Stop** cancels at any time.
+
+If Android blocks opening Settings from the background, enable *Display over other apps* for Cache Cleaner.
+
+## Known limits
+- Works with stock-style Settings (Pixel, Samsung, Motorola, OnePlus, Realme/Oppo with a direct "Clear cache" button).
+  Phones that hide "Clear cache" behind a "Clear data" pop-up (e.g. MIUI/HyperOS) or ask to confirm are not supported,
+  because the app refuses to tap anything that could delete data.
+- Roughly 1.5-3 s per app.
+
 Push to GitHub -> Actions builds a signed release APK and publishes it under Releases.

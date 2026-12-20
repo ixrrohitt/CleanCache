@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -66,7 +68,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -127,7 +132,7 @@ fun App(tick: Int) {
     val scope = rememberCoroutineScope()
 
     val usage = remember(tick) { Cleaner.hasUsageAccess(ctx) }
-    val shizuku = remember(tick) { Cleaner.shizukuState() }
+    val a11y = remember(tick) { Cleaner.hasAccessibility(ctx) }
 
     var skipped by rememberSaveable { mutableStateOf(false) }
     var apps by remember { mutableStateOf(emptyList<AppItem>()) }
@@ -138,7 +143,7 @@ fun App(tick: Int) {
     var status by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
     var tone by remember { mutableStateOf(Tone.Good) }
-    var shell by remember { mutableStateOf("checking") }
+    var job by remember { mutableStateOf<Job?>(null) }
 
     // Reload the app list only when usage access changes (not on every resume).
     LaunchedEffect(usage) {
@@ -147,16 +152,69 @@ fun App(tick: Int) {
         loading = false
     }
 
-    // Prove that Shizuku really works, not just that the permission exists.
-    LaunchedEffect(shizuku, tick) {
-        shell = if (shizuku == Cleaner.ShizukuState.Ready) {
-            shell = "checking"
-            Cleaner.verifyShizuku(ctx)
-        } else "none"
-    }
+    val needOnboarding = !skipped && (!a11y || (Build.VERSION.SDK_INT >= 26 && !usage))
 
-    val needOnboarding = Build.VERSION.SDK_INT >= 26 && !usage && !skipped
-    val shizukuOk = shizuku == Cleaner.ShizukuState.Ready && shell != "failed"
+    fun startClean() {
+        if (phase == Phase.Cleaning) return
+        phase = Phase.Cleaning
+        message = null
+        status = "Starting..."
+        job = scope.launch {
+            try {
+                val t0 = System.currentTimeMillis()
+                val known = usage && Build.VERSION.SDK_INT >= 26
+                val before = apps.sumOf { it.cacheBytes.coerceAtLeast(0L) }
+
+                val r = Cleaner.clean(ctx, apps.map { it.pkg }) { status = it }
+
+                status = "Verifying..."
+                val fresh = if (apps.isEmpty()) loadApps(ctx, usage) else refreshSizes(ctx, apps)
+                val after = fresh.sumOf { it.cacheBytes.coerceAtLeast(0L) }
+
+                val elapsed = System.currentTimeMillis() - t0
+                if (elapsed < 1500) delay(1500 - elapsed)
+                apps = fresh
+
+                if (!r.ok) {
+                    message = r.message
+                    tone = Tone.Bad
+                    phase = Phase.Idle
+                } else {
+                    val cleared = if (known) (before - after).coerceAtLeast(0L) else r.freedBytes
+                    freed = cleared
+                    remaining = if (known) after else 0L
+                    when {
+                        !known -> {
+                            message = r.message + "Done via ${r.method}. Allow usage access to verify the result."
+                            tone = Tone.Warn
+                        }
+                        after <= CLEAN_LIMIT -> {
+                            message = r.message + "Verified: only ${fmtSize(after)} cache left."
+                            tone = Tone.Good
+                        }
+                        else -> {
+                            message = r.message + "Cleared ${fmtSize(cleared)}. ${fmtSize(after)} is left " +
+                                "(running apps rewrite their cache). Tap Clean Again if you want another pass."
+                            tone = Tone.Warn
+                        }
+                    }
+                    phase = Phase.Done
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    apps = refreshSizes(ctx, apps)
+                    message = "Stopped."
+                    tone = Tone.Warn
+                    phase = Phase.Idle
+                }
+                throw e
+            } catch (e: Throwable) {
+                message = "Something went wrong: ${e.javaClass.simpleName}: ${e.message}"
+                tone = Tone.Bad
+                phase = Phase.Idle
+            }
+        }
+    }
 
     Box(
         Modifier
@@ -167,13 +225,10 @@ fun App(tick: Int) {
         if (needOnboarding) {
             PermissionScreen(
                 usage = usage,
-                shizuku = shizuku,
-                shizukuOk = shizukuOk,
+                a11y = a11y,
                 onUsage = { Cleaner.openUsageSettings(ctx) },
-                onShizuku = {
-                    if (shizuku == Cleaner.ShizukuState.NoPermission) Cleaner.requestShizuku()
-                    else Cleaner.openShizuku(ctx)
-                },
+                onAccessibility = { Cleaner.openAccessibilitySettings(ctx) },
+                onAppInfo = { Cleaner.openAppInfo(ctx) },
                 onContinue = { skipped = true }
             )
         } else {
@@ -187,69 +242,12 @@ fun App(tick: Int) {
                 message = message,
                 tone = tone,
                 usage = usage,
-                shizuku = shizuku,
-                shell = shell,
+                a11y = a11y,
                 onGithub = { Cleaner.openUrl(ctx, GITHUB) },
                 onUsage = { Cleaner.openUsageSettings(ctx) },
-                onShizuku = {
-                    when (shizuku) {
-                        Cleaner.ShizukuState.NoPermission -> Cleaner.requestShizuku()
-                        Cleaner.ShizukuState.NotRunning -> Cleaner.openShizuku(ctx)
-                        else -> {}
-                    }
-                },
-                onClean = {
-                    if (phase != Phase.Cleaning) {
-                        phase = Phase.Cleaning
-                        message = null
-                        status = "Starting..."
-                        scope.launch {
-                            val t0 = System.currentTimeMillis()
-                            val known = usage && Build.VERSION.SDK_INT >= 26
-                            val before = apps.sumOf { it.cacheBytes.coerceAtLeast(0L) }
-
-                            val r = Cleaner.clean(ctx, apps.map { it.pkg }) { status = it }
-
-                            status = "Verifying..."
-                            val fresh = if (apps.isEmpty()) loadApps(ctx, usage) else refreshSizes(ctx, apps)
-                            val after = fresh.sumOf { it.cacheBytes.coerceAtLeast(0L) }
-
-                            val elapsed = System.currentTimeMillis() - t0
-                            if (elapsed < 1500) delay(1500 - elapsed)
-                            apps = fresh
-
-                            if (!r.ok) {
-                                message = r.message
-                                tone = Tone.Bad
-                                phase = Phase.Idle
-                            } else {
-                                val cleared = if (known) (before - after).coerceAtLeast(0L) else r.freedBytes
-                                freed = cleared
-                                remaining = if (known) after else 0L
-                                when {
-                                    !known -> {
-                                        message = r.message + "Cleaned using ${r.method}. Allow usage access to verify the result."
-                                        tone = Tone.Warn
-                                    }
-                                    after <= CLEAN_LIMIT -> {
-                                        message = r.message + "Verified: only ${fmtSize(after)} cache left."
-                                        tone = Tone.Good
-                                    }
-                                    r.method == "Shizuku" -> {
-                                        message = r.message + "Cleared ${fmtSize(cleared)}. ${fmtSize(after)} came back or is locked by running apps."
-                                        tone = Tone.Warn
-                                    }
-                                    else -> {
-                                        message = r.message + "Android only let a normal app clear ${fmtSize(cleared)}. " +
-                                            "It blocks clearing other apps' cache, so turn on Shizuku for a full clean."
-                                        tone = Tone.Warn
-                                    }
-                                }
-                                phase = Phase.Done
-                            }
-                        }
-                    }
-                }
+                onAccessibility = { Cleaner.openAccessibilitySettings(ctx) },
+                onClean = { startClean() },
+                onStop = { job?.cancel() }
             )
         }
     }
@@ -259,15 +257,16 @@ fun App(tick: Int) {
 @Composable
 private fun PermissionScreen(
     usage: Boolean,
-    shizuku: Cleaner.ShizukuState,
-    shizukuOk: Boolean,
+    a11y: Boolean,
     onUsage: () -> Unit,
-    onShizuku: () -> Unit,
+    onAccessibility: () -> Unit,
+    onAppInfo: () -> Unit,
     onContinue: () -> Unit
 ) {
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -277,7 +276,7 @@ private fun PermissionScreen(
         Text("Welcome", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Ink)
         Spacer(Modifier.height(6.dp))
         Text(
-            "Allow these once and cleaning will just work.",
+            "Two quick permissions. No root, no PC, no Shizuku.",
             color = Muted,
             fontSize = 15.sp,
             textAlign = TextAlign.Center,
@@ -286,28 +285,35 @@ private fun PermissionScreen(
         Spacer(Modifier.height(24.dp))
 
         PermissionCard(
+            title = "Accessibility service",
+            desc = "Android doesn't let normal apps clear other apps' cache. This service opens each app's " +
+                "Storage screen in Settings and taps \"Clear cache\" for you. It never touches \"Clear data\". " +
+                "Open the list, pick Cache Cleaner and turn it on.",
+            granted = a11y,
+            button = "Open accessibility settings",
+            onClick = onAccessibility
+        )
+        if (!a11y && Build.VERSION.SDK_INT >= 33) {
+            Text(
+                "Switch greyed out or \"Restricted setting\"? Tap below, then ⋮ (top right) → Allow restricted settings. " +
+                    "Then come back and turn the service on.",
+                color = Muted,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 28.dp, vertical = 4.dp)
+            )
+            SoftButton("Open App info", enabled = true, onClick = onAppInfo, compact = true)
+        }
+        PermissionCard(
             title = "Usage access",
             desc = "Needed to read each app's cache size and to verify the clean. Open the list, pick Cache Cleaner and turn it on.",
             granted = usage,
             button = "Allow usage access",
             onClick = onUsage
         )
-        PermissionCard(
-            title = "Shizuku (recommended)",
-            desc = when (shizuku) {
-                Cleaner.ShizukuState.Ready -> if (shizukuOk) "Connected and verified. Full cleaning is enabled."
-                else "Permission given but Shizuku is not responding. Restart Shizuku."
-                Cleaner.ShizukuState.NoPermission -> "Shizuku is running. Allow Cache Cleaner to use it."
-                Cleaner.ShizukuState.NotRunning ->
-                    "Android blocks normal apps from clearing other apps' cache. Shizuku lets this app do it for real. Open Shizuku and tap Start."
-            },
-            granted = shizukuOk,
-            button = if (shizuku == Cleaner.ShizukuState.NoPermission) "Allow Shizuku" else "Open Shizuku",
-            onClick = onShizuku
-        )
 
         Spacer(Modifier.height(20.dp))
-        SoftButton(if (usage) "Continue" else "Skip for now", enabled = true, onClick = onContinue)
+        SoftButton(if (a11y && usage) "Continue" else "Skip for now", enabled = true, onClick = onContinue)
     }
 }
 
@@ -350,12 +356,12 @@ private fun MainScreen(
     message: String?,
     tone: Tone,
     usage: Boolean,
-    shizuku: Cleaner.ShizukuState,
-    shell: String,
+    a11y: Boolean,
     onGithub: () -> Unit,
     onUsage: () -> Unit,
-    onShizuku: () -> Unit,
-    onClean: () -> Unit
+    onAccessibility: () -> Unit,
+    onClean: () -> Unit,
+    onStop: () -> Unit
 ) {
     val total = remember(apps) { apps.sumOf { it.cacheBytes.coerceAtLeast(0L) } }
     val maxCache = remember(apps) { apps.maxOfOrNull { it.cacheBytes } ?: 0L }
@@ -402,11 +408,11 @@ private fun MainScreen(
             SoftButton(
                 text = when (phase) {
                     Phase.Idle -> "Clean Now"
-                    Phase.Cleaning -> "Cleaning..."
+                    Phase.Cleaning -> "Stop"
                     Phase.Done -> "Clean Again"
                 },
-                enabled = phase != Phase.Cleaning,
-                onClick = onClean
+                enabled = true,
+                onClick = if (phase == Phase.Cleaning) onStop else onClean
             )
             Spacer(Modifier.height(16.dp))
         }
@@ -416,13 +422,13 @@ private fun MainScreen(
             }
         }
         item(key = "status", contentType = "status") {
-            StatusRow(usage, shizuku, shell, onUsage, onShizuku)
+            StatusRow(usage, a11y, onUsage, onAccessibility)
         }
-        if (shizuku != Cleaner.ShizukuState.Ready) {
+        if (!a11y) {
             item(key = "hint", contentType = "hint") {
                 Text(
-                    "Android doesn't let normal apps clear other apps' cache. For a real full clean: open Shizuku, " +
-                        "tap Start (Wireless debugging), then allow Cache Cleaner.",
+                    "Android doesn't let normal apps clear other apps' cache directly. Turn on the Cache Cleaner " +
+                        "accessibility service and it will do it for you through Settings, hands-free.",
                     color = Muted,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
@@ -448,12 +454,10 @@ private fun MainScreen(
 @Composable
 private fun StatusRow(
     usage: Boolean,
-    shizuku: Cleaner.ShizukuState,
-    shell: String,
+    a11y: Boolean,
     onUsage: () -> Unit,
-    onShizuku: () -> Unit
+    onAccessibility: () -> Unit
 ) {
-    val shizukuReady = shizuku == Cleaner.ShizukuState.Ready && shell != "failed"
     Row(
         Modifier
             .fillMaxWidth()
@@ -469,16 +473,10 @@ private fun StatusRow(
         )
         StatusChip(
             modifier = Modifier.weight(1f),
-            label = "Shizuku",
-            value = when {
-                shizuku == Cleaner.ShizukuState.NotRunning -> "Not running"
-                shizuku == Cleaner.ShizukuState.NoPermission -> "Tap to allow"
-                shell == "checking" -> "Checking..."
-                shell == "failed" -> "Not responding"
-                else -> "Ready ($shell)"
-            },
-            ok = shizukuReady,
-            onClick = onShizuku
+            label = "Accessibility",
+            value = if (a11y) "On" else "Tap to turn on",
+            ok = a11y,
+            onClick = { if (!a11y) onAccessibility() }
         )
     }
 }

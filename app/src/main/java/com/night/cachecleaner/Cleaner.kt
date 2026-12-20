@@ -1,15 +1,11 @@
 package com.night.cachecleaner
 
 import android.app.AppOpsManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.IBinder
 import android.os.Process
 import android.os.StatFs
 import android.os.storage.StorageManager
@@ -17,14 +13,10 @@ import android.provider.Settings
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import rikka.shizuku.Shizuku
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import kotlin.coroutines.resume
 
 object Cleaner {
 
@@ -35,46 +27,36 @@ object Cleaner {
         val method: String = ""
     )
 
-    enum class ShizukuState { NotRunning, NoPermission, Ready }
-
-    private var service: IUserService? = null
     private val SAFE_PKG = Regex("^[A-Za-z0-9._]+$")
+    private const val MIN_CACHE = 200L * 1024 // skip apps with less than 200 KB cache
 
     fun freeBytes(): Long = StatFs(Environment.getDataDirectory().path).availableBytes
 
     // ---------- links / settings ----------
 
+    private fun launch(ctx: Context, intent: Intent): Boolean = try {
+        ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (_: Exception) {
+        false
+    }
+
     fun openUrl(ctx: Context, url: String) {
-        try {
-            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: Exception) {
-        }
+        launch(ctx, Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
 
     fun openUsageSettings(ctx: Context) {
-        try {
-            ctx.startActivity(
-                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        } catch (e: Exception) {
-            try {
-                ctx.startActivity(
-                    Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            } catch (_: Exception) {
-            }
-        }
+        val specific = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+        if (!launch(ctx, specific)) launch(ctx, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
     }
 
-    /** Opens the Shizuku app if installed, otherwise its download page. */
-    fun openShizuku(ctx: Context) {
-        val launch = ctx.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-        if (launch != null) {
-            ctx.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } else {
-            openUrl(ctx, "https://shizuku.rikka.app/download/")
-        }
+    fun openAccessibilitySettings(ctx: Context) {
+        launch(ctx, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+
+    /** Android 13+: sideloaded apps need "Allow restricted settings" here before the accessibility switch works. */
+    fun openAppInfo(ctx: Context) {
+        launch(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
     }
 
     // ---------- permissions ----------
@@ -91,67 +73,9 @@ object Cleaner {
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
-    fun shizukuState(): ShizukuState = try {
-        if (!Shizuku.pingBinder()) ShizukuState.NotRunning
-        else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) ShizukuState.Ready
-        else ShizukuState.NoPermission
-    } catch (e: Throwable) {
-        ShizukuState.NotRunning
-    }
+    fun hasAccessibility(ctx: Context): Boolean = CacheAccessibilityService.isEnabled(ctx)
 
-    fun requestShizuku() {
-        try {
-            Shizuku.requestPermission(100)
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun resetService() {
-        service = null
-    }
-
-    // ---------- Shizuku ----------
-
-    private suspend fun getService(ctx: Context): IUserService {
-        service?.takeIf { it.asBinder().pingBinder() }?.let { return it }
-        service = null
-        val args = Shizuku.UserServiceArgs(
-            ComponentName(ctx.packageName, UserService::class.java.name)
-        ).daemon(false).processNameSuffix("cache").debuggable(false).version(1)
-
-        return withTimeout(8000) {
-            suspendCancellableCoroutine { cont ->
-                val conn = object : ServiceConnection {
-                    override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-                        val s = IUserService.Stub.asInterface(binder)
-                        service = s
-                        if (cont.isActive) cont.resume(s)
-                    }
-
-                    override fun onServiceDisconnected(name: ComponentName) {
-                        service = null
-                    }
-                }
-                Shizuku.bindUserService(args, conn)
-            }
-        }
-    }
-
-    /** Runs `id` through Shizuku to prove it really gives shell access. Returns "shell", "root" or "failed". */
-    suspend fun verifyShizuku(ctx: Context): String = withContext(Dispatchers.IO) {
-        try {
-            val out = getService(ctx).exec("id")
-            when {
-                out.contains("uid=0(") -> "root"
-                out.contains("uid=2000(") -> "shell"
-                else -> "failed"
-            }
-        } catch (e: Throwable) {
-            "failed"
-        }
-    }
-
-    // ---------- StorageManager (weak fallback, Android 8+) ----------
+    // ---------- StorageManager (fast but weak, Android 8+) ----------
 
     @RequiresApi(26)
     private fun trimWithStorageManager(ctx: Context) {
@@ -190,62 +114,56 @@ object Cleaner {
 
     // ---------- entry point ----------
 
+    /**
+     * Pass 1 (Android 8+): ask the system to free space, which trims many caches instantly.
+     * Pass 2: accessibility service opens each app's Storage page and taps "Clear cache".
+     * Cancelling the calling coroutine stops pass 2 cleanly.
+     */
     suspend fun clean(ctx: Context, pkgs: List<String>, onStatus: (String) -> Unit): Result =
         withContext(Dispatchers.IO) {
+            val app = ctx.applicationContext
             val before = freeBytes()
-            clearOwnCache(ctx)
-            var method = ""
+            clearOwnCache(app)
+            val methods = mutableListOf<String>()
             var note = ""
 
-            if (shizukuState() == ShizukuState.Ready) {
+            if (Build.VERSION.SDK_INT >= 26) {
+                onStatus("Asking Android to free space...")
                 try {
-                    val s = getService(ctx)
-                    onStatus("Trimming all caches...")
-                    s.exec("pm trim-caches 999999999999")
-
-                    // Second pass: anything still holding cache gets cleared app by app.
-                    if (hasUsageAccess(ctx)) {
-                        val targets = pkgs.filter { SAFE_PKG.matches(it) && cacheBytesOf(ctx, it) > 200 * 1024 }
-                        val chunks = targets.chunked(6)
-                        for ((i, chunk) in chunks.withIndex()) {
-                            onStatus("Clearing apps ${minOf((i + 1) * 6, targets.size)}/${targets.size}")
-                            s.exec(
-                                "for p in ${chunk.joinToString(" ")}; do " +
-                                    "pm clear --cache-only \$p >/dev/null 2>&1 & done; wait"
-                            )
-                        }
-                    }
-                    method = "Shizuku"
-                } catch (e: Throwable) {
-                    resetService()
-                    note = "Shizuku failed (${e.message ?: e.javaClass.simpleName}). "
+                    trimWithStorageManager(app)
+                    methods += "System"
+                } catch (e: Exception) {
+                    note += "System trim skipped (${e.javaClass.simpleName}). "
                 }
             }
 
-            if (method.isEmpty()) {
-                if (Build.VERSION.SDK_INT >= 26) {
-                    onStatus("Asking Android to free space...")
-                    try {
-                        trimWithStorageManager(ctx)
-                        method = "System"
-                    } catch (e: Throwable) {
-                        return@withContext Result(
-                            false,
-                            "${note}System method failed: ${e.javaClass.simpleName}: ${e.message}"
-                        )
-                    }
+            if (CacheAccessibilityService.isEnabled(app)) {
+                val svc = CacheAccessibilityService.awaitInstance()
+                if (svc == null) {
+                    note += "Accessibility service is not connected yet. Switch it off and on again in Settings. "
                 } else {
-                    try {
-                        ctx.startActivity(
-                            Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
-                    } catch (_: Exception) {
+                    // Re-measure after pass 1 so only apps that still hold cache are visited.
+                    val targets = pkgs.filter {
+                        it != app.packageName && SAFE_PKG.matches(it) &&
+                            cacheBytesOf(app, it).let { c -> c < 0 || c > MIN_CACHE }
                     }
-                    return@withContext Result(false, "${note}Android 7.x needs Shizuku for cleaning. Opened Storage settings.")
+                    if (targets.isNotEmpty()) {
+                        val s = svc.clearCaches(targets) { i, total, name ->
+                            onStatus("Clearing ${i + 1}/$total: $name")
+                        }
+                        note += s.describe()
+                    }
+                    methods += "Accessibility"
                 }
+            } else {
+                note += "Turn on the Cache Cleaner accessibility service for a full clean. "
+            }
+
+            if (methods.isEmpty()) {
+                return@withContext Result(false, note.ifBlank { "Nothing could be cleaned." })
             }
 
             delay(400)
-            Result(true, note, (freeBytes() - before).coerceAtLeast(0L), method)
+            Result(true, note, (freeBytes() - before).coerceAtLeast(0L), methods.joinToString(" + "))
         }
 }
