@@ -28,7 +28,7 @@ object Cleaner {
     )
 
     private val SAFE_PKG = Regex("^[A-Za-z0-9._]+$")
-    private const val RETRY_MIN = 512L * 1024 // apps still above this after pass 1 get a second pass
+    private const val RETRY_MIN = 1L * 1024 * 1024 // apps still above this after pass 1 get a second pass
 
     fun freeBytes(): Long = StatFs(Environment.getDataDirectory().path).availableBytes
 
@@ -154,7 +154,7 @@ object Cleaner {
 
                         // Second pass: anything still holding cache (running apps rewrite some).
                         if (s1.abort == null) {
-                            val left = targets.filter { cacheBytesOf(app, it) > RETRY_MIN }
+                            val left = targets.filter { it !in s1.failedPkgs && cacheBytesOf(app, it) > RETRY_MIN }
                             if (left.isNotEmpty()) {
                                 val s2 = svc.clearCaches(left) { i, total, name ->
                                     onStatus("Second pass ${i + 1}/$total: $name")

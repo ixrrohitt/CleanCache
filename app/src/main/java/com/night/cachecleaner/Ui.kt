@@ -144,6 +144,9 @@ fun App(tick: Int) {
     var message by remember { mutableStateOf<String?>(null) }
     var tone by remember { mutableStateOf(Tone.Good) }
     var job by remember { mutableStateOf<Job?>(null) }
+    var update by remember { mutableStateOf<Updater.Info?>(null) }
+
+    LaunchedEffect(Unit) { update = Updater.check(ctx) }
 
     // Reload the app list only when usage access changes (not on every resume).
     LaunchedEffect(usage) {
@@ -247,6 +250,8 @@ fun App(tick: Int) {
                 onUsage = { Cleaner.openUsageSettings(ctx) },
                 onAccessibility = { Cleaner.openAccessibilitySettings(ctx) },
                 onClean = { startClean() },
+                update = update,
+                onUpdate = { update?.let { Cleaner.openUrl(ctx, it.apkUrl) } },
                 onStop = { job?.cancel() }
             )
         }
@@ -361,6 +366,8 @@ private fun MainScreen(
     onUsage: () -> Unit,
     onAccessibility: () -> Unit,
     onClean: () -> Unit,
+    update: Updater.Info?,
+    onUpdate: () -> Unit,
     onStop: () -> Unit
 ) {
     val total = remember(apps) { apps.sumOf { it.cacheBytes.coerceAtLeast(0L) } }
@@ -399,6 +406,27 @@ private fun MainScreen(
                         .clickable { onGithub() }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 )
+            }
+        }
+        if (update != null) {
+            item(key = "update", contentType = "update") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                        .soft()
+                        .padding(16.dp)
+                ) {
+                    Text("Update available: ${update.tag}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "A newer version is on GitHub. Download it and install over this one.",
+                        color = Muted,
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    SoftButton("Download update", enabled = true, onClick = onUpdate, compact = true)
+                }
             }
         }
         item(key = "gauge", contentType = "gauge") {

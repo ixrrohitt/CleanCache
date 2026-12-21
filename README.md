@@ -30,6 +30,11 @@ Pure system apps (Settings, SystemUI...) are skipped on purpose. Updated system 
 and all user-installed apps are cleaned. On high-DPI / large-font phones the service scrolls the Settings pages by itself
 until it finds "Storage" and "Clear cache".
 
+## Updates
+Every push to GitHub builds a release tagged `v2.0.<run number>`; versionCode/versionName come from the same run number,
+so each build is newer than the last and installs over it (same signing key). The app checks GitHub on start and shows an
+"Update available" card with a download button. If an install ever says "invalid package", uninstall the old copy once.
+
 ## Known limits
 - Works with stock-style Settings (Pixel, Samsung, Motorola, OnePlus, Realme/Oppo with a direct "Clear cache" button).
   Phones that hide "Clear cache" behind a "Clear data" pop-up (e.g. MIUI/HyperOS) or ask to confirm are not supported,

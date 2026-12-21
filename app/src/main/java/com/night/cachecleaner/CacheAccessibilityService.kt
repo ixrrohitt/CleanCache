@@ -1,12 +1,16 @@
 package com.night.cachecleaner
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Path
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
@@ -23,7 +27,7 @@ import java.util.Locale
  * App info -> Storage -> "Clear cache".
  *
  * Safety: the only things this service ever taps are
- *  1. a node whose text is EXACTLY the "Clear cache" label, and
+ *  1. a node whose text is the "Clear cache" label, and
  *  2. the "Storage" row that leads to that button.
  * It never taps "Clear data / Clear storage" and never confirms any dialog.
  */
@@ -31,6 +35,9 @@ class CacheAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var windowChangedAt = 0L
+
+    @Volatile
+    private var lastDump: String? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -62,7 +69,9 @@ class CacheAccessibilityService : AccessibilityService() {
         val empty: Int,
         val failed: Int,
         val abort: String?,
-        val failedNames: List<String> = emptyList()
+        val failedNames: List<String> = emptyList(),
+        val failedPkgs: Set<String> = emptySet(),
+        val debug: String? = null
     ) {
         fun describe(): String = buildString {
             append("Cleared $cleared app${if (cleared == 1) "" else "s"}")
@@ -75,12 +84,18 @@ class CacheAccessibilityService : AccessibilityService() {
             }
             append(". ")
             if (abort != null) append("$abort ")
+            if (failed > 0 && debug != null) append("Screen at first failure: ${debug.take(260)}. ")
         }
     }
 
-    private enum class Outcome { Cleared, Nothing, NotFound, NeedsConfirm, Blocked }
+    private enum class Outcome { Cleared, Nothing, NotFound, TapFailed, NeedsConfirm, Blocked }
+
+    private enum class Press { Done, Dialog, Failed }
 
     private class Labels(val settingsPkg: String, val clearCache: Set<String>, val storage: Set<String>)
+
+    /** The matched text node plus the node we expect to receive the click. */
+    private class Target(val text: AccessibilityNodeInfo, val button: AccessibilityNodeInfo)
 
     /** Cancellable. Always brings the app back to the front when it ends or is stopped. */
     suspend fun clearCaches(
@@ -94,7 +109,19 @@ class CacheAccessibilityService : AccessibilityService() {
         var strikes = 0
         var lastFail: Outcome? = null
         var abort: String? = null
+        var debug: String? = null
         val failedNames = ArrayList<String>()
+        val failedPkgs = HashSet<String>()
+
+        // Keep the screen awake while Settings flips through the apps.
+        var wakeLock: PowerManager.WakeLock? = null
+        try {
+            @Suppress("DEPRECATION")
+            wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE, "cachecleaner:clean")
+            wakeLock.acquire(30L * 60L * 1000L)
+        } catch (_: Exception) {
+        }
 
         Toast.makeText(applicationContext, "Cleaning... please don't touch the screen", Toast.LENGTH_LONG).show()
         try {
@@ -105,6 +132,7 @@ class CacheAccessibilityService : AccessibilityService() {
                 }
                 val name = appName(pkg)
                 onProgress(i, pkgs.size, name)
+                lastDump = null
                 val outcome = clearOne(pkg, labels)
                 when (outcome) {
                     Outcome.Cleared -> {
@@ -118,6 +146,8 @@ class CacheAccessibilityService : AccessibilityService() {
                     else -> {
                         failed++
                         failedNames += name
+                        failedPkgs += pkg
+                        if (debug == null && (outcome == Outcome.NotFound || outcome == Outcome.TapFailed)) debug = lastDump
                         strikes = if (outcome == lastFail) strikes + 1 else 1
                         lastFail = outcome
                     }
@@ -128,6 +158,8 @@ class CacheAccessibilityService : AccessibilityService() {
                             "Android blocked opening Settings from the background. Keep the screen on, stay in the app until it starts, and try again."
                         Outcome.NeedsConfirm ->
                             "This phone asks for confirmation before clearing cache. For safety the app never taps confirm buttons."
+                        Outcome.TapFailed ->
+                            "Found the Clear cache button but this phone ignored every kind of tap."
                         else ->
                             "Could not find the Clear cache button on this phone's Settings screens."
                     }
@@ -135,9 +167,13 @@ class CacheAccessibilityService : AccessibilityService() {
                 }
             }
         } finally {
+            try {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            } catch (_: Exception) {
+            }
             backToApp()
         }
-        Summary(cleared, empty, failed, abort, failedNames)
+        Summary(cleared, empty, failed, abort, failedNames, failedPkgs, debug)
     }
 
     // ---------- one app ----------
@@ -163,41 +199,28 @@ class CacheAccessibilityService : AccessibilityService() {
             val now = SystemClock.uptimeMillis()
 
             // 1) Clear cache button visible? (Storage screen, or the app info screen on older Android)
-            val cacheBtn = findButton(root, l.clearCache)
-            if (cacheBtn != null) {
-                if (!cacheBtn.isEnabled) {
+            val target = findTarget(root, l.clearCache, true)
+            if (target != null) {
+                if (!target.button.isEnabled) {
                     // Greyed out: either really 0 cache, or Settings is still measuring. Wait a bit first.
                     if (disabledSince == 0L) disabledSince = now
                     if (now - disabledSince > DISABLED_GRACE_MS) return Outcome.Nothing
                     delay(POLL_MS)
                     continue
                 }
-                if (cacheBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    delay(CLICK_SETTLE_MS)
-                    if (confirmDialogShowing()) {
-                        performGlobalAction(GLOBAL_ACTION_BACK) // dismiss, never confirm
-                        return Outcome.NeedsConfirm
+                when (pressClearCache(target, l)) {
+                    Press.Done -> return Outcome.Cleared
+                    Press.Dialog -> return Outcome.NeedsConfirm
+                    Press.Failed -> {
+                        lastDump = "[button found, tap ignored] " + dumpScreen(rootInActiveWindow)
+                        return Outcome.TapFailed
                     }
-                    // Success = Settings greys the button out (cache is now 0). Tap once more if it stays enabled.
-                    val v0 = SystemClock.uptimeMillis()
-                    var retried = false
-                    while (SystemClock.uptimeMillis() - v0 < VERIFY_MS) {
-                        val r = rootInActiveWindow
-                        val b = if (r != null && r.packageName?.toString() == l.settingsPkg) findButton(r, l.clearCache) else null
-                        if (b == null || !b.isEnabled) return Outcome.Cleared
-                        if (!retried && SystemClock.uptimeMillis() - v0 > 800) {
-                            b.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                            retried = true
-                        }
-                        delay(POLL_MS)
-                    }
-                    return Outcome.Cleared
                 }
             }
 
             // 2) Otherwise open the Storage row
             if (now - storageClickedAt > STORAGE_RETRY_MS) {
-                val entry = findButton(root, l.storage) ?: findStorageHeuristic(root)
+                val entry = findTarget(root, l.storage, false)?.button ?: findStorageHeuristic(root)
                 if (entry != null && entry.isEnabled && entry.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     storageClickedAt = now
                     // New page: reset scrolling state
@@ -223,7 +246,68 @@ class CacheAccessibilityService : AccessibilityService() {
             }
             delay(POLL_MS)
         }
+        val r = rootInActiveWindow
+        lastDump = (if (r != null && r.packageName?.toString() != l.settingsPkg) "[${r.packageName}] " else "") + dumpScreen(r)
         return Outcome.NotFound
+    }
+
+    /**
+     * Presses "Clear cache" and checks that Settings really greyed it out. Tries, in order:
+     * the button, its text view, a clickable parent, and finally a real finger-style tap on its position.
+     */
+    private suspend fun pressClearCache(t: Target, l: Labels): Press {
+        for (attempt in 0 until 4) {
+            when (attempt) {
+                0 -> t.button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                1 -> t.text.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                2 -> {
+                    var p = t.button.parent
+                    var d = 0
+                    while (p != null && d < 3) {
+                        if (p.isClickable && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) break
+                        p = p.parent
+                        d++
+                    }
+                }
+                else -> tapAt(t.button)
+            }
+            delay(CLICK_SETTLE_MS)
+            if (confirmDialogShowing()) {
+                performGlobalAction(GLOBAL_ACTION_BACK) // dismiss, never confirm
+                return Press.Dialog
+            }
+            val until = SystemClock.uptimeMillis() + VERIFY_MS
+            while (SystemClock.uptimeMillis() < until) {
+                val r = rootInActiveWindow
+                val now = if (r != null && r.packageName?.toString() == l.settingsPkg) findTarget(r, l.clearCache, true) else null
+                if (now == null || !now.button.isEnabled) return Press.Done
+                delay(POLL_MS)
+            }
+        }
+        return Press.Failed
+    }
+
+    /** Real tap at the centre of [node] (API 24+). Skipped if the node is off-screen or under the system bars. */
+    private fun tapAt(node: AccessibilityNodeInfo): Boolean {
+        if (Build.VERSION.SDK_INT < 24) return false
+        if (!node.isVisibleToUser) return false
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r.isEmpty) return false
+        val dm = resources.displayMetrics
+        val cx = r.exactCenterX()
+        val cy = r.exactCenterY()
+        if (cx < 0f || cx > dm.widthPixels || cy < dm.heightPixels * 0.06f || cy > dm.heightPixels * 0.94f) return false
+        return try {
+            val path = Path()
+            path.moveTo(cx, cy)
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+                .build()
+            dispatchGesture(gesture, null, null)
+        } catch (e: Exception) {
+            false
+        }
     }
 
     /** Opens App info for [pkg] and waits until the new Settings window really appeared. */
@@ -315,16 +399,22 @@ class CacheAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** Clickable node whose text is EXACTLY one of [labels]. Visible matches win; off-screen ones are accepted too. */
-    private fun findButton(root: AccessibilityNodeInfo, labels: Set<String>): AccessibilityNodeInfo? {
-        var offScreen: AccessibilityNodeInfo? = null
+    /**
+     * Node whose text matches one of [labels] (exactly, or - when [lenient] - starting with it plus a few
+     * extra characters). Visible matches win; off-screen ones are accepted too.
+     */
+    private fun findTarget(root: AccessibilityNodeInfo, labels: Set<String>, lenient: Boolean): Target? {
+        var offScreen: Target? = null
         for (label in labels) {
             val hits = root.findAccessibilityNodeInfosByText(label) ?: continue
             for (n in hits) {
-                if (textOf(n) != label) continue
-                val btn = clickableAncestor(n) ?: continue
-                if (n.isVisibleToUser) return btn
-                if (offScreen == null) offScreen = btn
+                val t = textOf(n) ?: continue
+                val ok = t == label || (lenient && t.startsWith(label) && t.length <= label.length + 12)
+                if (!ok) continue
+                val btn = clickableAncestor(n) ?: (if (lenient) n else null) ?: continue
+                val tg = Target(n, btn)
+                if (n.isVisibleToUser) return tg
+                if (offScreen == null) offScreen = tg
             }
         }
         return offScreen
@@ -384,6 +474,21 @@ class CacheAccessibilityService : AccessibilityService() {
         return r.findAccessibilityNodeInfosByViewId("android:id/button1").isNotEmpty()
     }
 
+    /** Short list of the texts on screen ("*" = clickable), used to diagnose phones we can't handle yet. */
+    private fun dumpScreen(root: AccessibilityNodeInfo?): String {
+        if (root == null) return "no window"
+        val out = ArrayList<String>()
+
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || out.size >= 16 || depth > 25) return
+            val t = (n.text ?: n.contentDescription)?.toString()?.trim()
+            if (!t.isNullOrEmpty()) out += t.take(28) + (if (n.isClickable) "*" else "")
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return out.joinToString(" | ")
+    }
+
     // ---------- statics ----------
 
     companion object {
@@ -394,14 +499,14 @@ class CacheAccessibilityService : AccessibilityService() {
         private const val POLL_MS = 120L
         private const val STEP_TIMEOUT_MS = 12000L
         private const val LAUNCH_TIMEOUT_MS = 3000L
-        private const val CLICK_SETTLE_MS = 400L
+        private const val CLICK_SETTLE_MS = 450L
         private const val DISABLED_GRACE_MS = 1300L
         private const val STORAGE_RETRY_MS = 1200L
         private const val SCROLL_GAP_MS = 450L
         private const val MAX_SCROLLS = 10
         private const val PAGE_SETTLE_MS = 600L
         private const val MAX_STRIKES = 6
-        private const val VERIFY_MS = 2000L
+        private const val VERIFY_MS = 1100L
 
         private val CLEAR_CACHE_FALLBACK = setOf(
             "clear cache", "कैश साफ़ करें", "कैश साफ करें", "कैश हटाएं", "कैश हटाएँ", "कैश मिटाएं",

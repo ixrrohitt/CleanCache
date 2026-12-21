@@ -4,6 +4,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Every CI build gets a higher versionCode automatically, so updates always install over the previous build.
+val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+
 android {
     namespace = "com.night.cachecleaner"
     compileSdk = 34
@@ -12,8 +15,8 @@ android {
         applicationId = "com.night.cachecleaner"
         minSdk = 21
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.0.3"
+        versionCode = 1000 + runNumber
+        versionName = "2.0.$runNumber"
     }
 
     signingConfigs {
