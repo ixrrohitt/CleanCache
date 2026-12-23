@@ -1,6 +1,7 @@
 package com.night.cachecleaner
 
 import android.os.Build
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -39,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -131,8 +133,10 @@ fun App(tick: Int) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val usage = remember(tick) { Cleaner.hasUsageAccess(ctx) }
-    val a11y = remember(tick) { Cleaner.hasAccessibility(ctx) }
+    var refresh by remember { mutableIntStateOf(0) }
+    val usage = remember(tick, refresh) { Cleaner.hasUsageAccess(ctx) }
+    val a11y = remember(tick, refresh) { Cleaner.hasAccessibility(ctx) }
+    var pendingClean by rememberSaveable { mutableStateOf(false) }
 
     var skipped by rememberSaveable { mutableStateOf(false) }
     var apps by remember { mutableStateOf(emptyList<AppItem>()) }
@@ -155,7 +159,8 @@ fun App(tick: Int) {
         loading = false
     }
 
-    val needOnboarding = !skipped && (!a11y || (Build.VERSION.SDK_INT >= 26 && !usage))
+    // Accessibility stays OFF between cleanings on purpose, so only usage access is asked for up front.
+    val needOnboarding = !skipped && Build.VERSION.SDK_INT >= 26 && !usage
 
     fun startClean() {
         if (phase == Phase.Cleaning) return
@@ -203,6 +208,8 @@ fun App(tick: Int) {
                     }
                     phase = Phase.Done
                 }
+                delay(700)
+                refresh++
             } catch (e: CancellationException) {
                 withContext(NonCancellable) {
                     apps = refreshSizes(ctx, apps)
@@ -216,6 +223,14 @@ fun App(tick: Int) {
                 tone = Tone.Bad
                 phase = Phase.Idle
             }
+        }
+    }
+
+    // Came back from the accessibility settings with the service on: start the clean that was waiting.
+    LaunchedEffect(a11y) {
+        if (a11y && pendingClean) {
+            pendingClean = false
+            startClean()
         }
     }
 
@@ -249,7 +264,14 @@ fun App(tick: Int) {
                 onGithub = { Cleaner.openUrl(ctx, GITHUB) },
                 onUsage = { Cleaner.openUsageSettings(ctx) },
                 onAccessibility = { Cleaner.openAccessibilitySettings(ctx) },
-                onClean = { startClean() },
+                onClean = {
+                    if (a11y) startClean()
+                    else {
+                        pendingClean = true
+                        Toast.makeText(ctx, "Turn ON Cache Cleaner, then come back. Cleaning starts by itself.", Toast.LENGTH_LONG).show()
+                        Cleaner.openAccessibilitySettings(ctx)
+                    }
+                },
                 update = update,
                 onUpdate = { update?.let { Cleaner.openUrl(ctx, it.apkUrl) } },
                 onStop = { job?.cancel() }
@@ -455,8 +477,9 @@ private fun MainScreen(
         if (!a11y) {
             item(key = "hint", contentType = "hint") {
                 Text(
-                    "Android doesn't let normal apps clear other apps' cache directly. Turn on the Cache Cleaner " +
-                        "accessibility service and it will do it for you through Settings, hands-free.",
+                    "Accessibility is kept OFF so payment apps (GPay, PhonePe, Paytm, banks) work normally. " +
+                        "Tap Clean Now: it opens the setting, you turn Cache Cleaner on, come back, and cleaning starts. " +
+                        "The service switches itself off when it is done.",
                     color = Muted,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
@@ -502,7 +525,7 @@ private fun StatusRow(
         StatusChip(
             modifier = Modifier.weight(1f),
             label = "Accessibility",
-            value = if (a11y) "On" else "Tap to turn on",
+            value = if (a11y) "On" else "Off (auto)",
             ok = a11y,
             onClick = { if (!a11y) onAccessibility() }
         )

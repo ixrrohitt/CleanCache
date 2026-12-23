@@ -30,6 +30,10 @@ Pure system apps (Settings, SystemUI...) are skipped on purpose. Updated system 
 and all user-installed apps are cleaned. On high-DPI / large-font phones the service scrolls the Settings pages by itself
 until it finds "Storage" and "Clear cache".
 
+## Payment apps
+GPay / PhonePe / Paytm / bank apps refuse to run while ANY accessibility service is on. So the service is only on while
+cleaning: tap Clean Now -> turn Cache Cleaner on -> come back -> it cleans and switches itself off (Android 7+).
+
 ## Updates
 Every push to GitHub builds a release tagged `v2.0.<run number>`; versionCode/versionName come from the same run number,
 so each build is newer than the last and installs over it (same signing key). The app checks GitHub on start and shows an

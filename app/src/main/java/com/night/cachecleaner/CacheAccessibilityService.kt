@@ -64,6 +64,17 @@ class CacheAccessibilityService : AccessibilityService() {
 
     // ---------- public API ----------
 
+    /** Switches the service off again (API 24+) so banking / UPI apps, which refuse to run next to one, keep working. */
+    fun switchOff(): Boolean {
+        if (Build.VERSION.SDK_INT < 24) return false
+        return try {
+            disableSelf()
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     data class Summary(
         val cleared: Int,
         val empty: Int,

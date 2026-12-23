@@ -126,6 +126,7 @@ object Cleaner {
             clearOwnCache(app)
             val methods = mutableListOf<String>()
             var note = ""
+            var offNote = ""
 
             if (Build.VERSION.SDK_INT >= 26) {
                 onStatus("Asking Android to free space...")
@@ -142,26 +143,32 @@ object Cleaner {
                 if (svc == null) {
                     note += "Accessibility service is not connected yet. Switch it off and on again in Settings. "
                 } else {
-                    // Every app that still holds any cache (unknown size = try anyway).
-                    val targets = pkgs.filter {
-                        it != app.packageName && SAFE_PKG.matches(it) && cacheBytesOf(app, it) != 0L
-                    }
-                    if (targets.isNotEmpty()) {
-                        val s1 = svc.clearCaches(targets) { i, total, name ->
-                            onStatus("Clearing ${i + 1}/$total: $name")
+                    try {
+                        // Every app that still holds any cache (unknown size = try anyway).
+                        val targets = pkgs.filter {
+                            it != app.packageName && SAFE_PKG.matches(it) && cacheBytesOf(app, it) != 0L
                         }
-                        note += s1.describe()
+                        if (targets.isNotEmpty()) {
+                            val s1 = svc.clearCaches(targets) { i, total, name ->
+                                onStatus("Clearing ${i + 1}/$total: $name")
+                            }
+                            note += s1.describe()
 
-                        // Second pass: anything still holding cache (running apps rewrite some).
-                        if (s1.abort == null) {
-                            val left = targets.filter { it !in s1.failedPkgs && cacheBytesOf(app, it) > RETRY_MIN }
-                            if (left.isNotEmpty()) {
-                                val s2 = svc.clearCaches(left) { i, total, name ->
-                                    onStatus("Second pass ${i + 1}/$total: $name")
+                            // Second pass: anything still holding cache (running apps rewrite some).
+                            if (s1.abort == null) {
+                                val left = targets.filter { it !in s1.failedPkgs && cacheBytesOf(app, it) > RETRY_MIN }
+                                if (left.isNotEmpty()) {
+                                    val s2 = svc.clearCaches(left) { i, total, name ->
+                                        onStatus("Second pass ${i + 1}/$total: $name")
+                                    }
+                                    note += "Second pass: ${s2.describe()}"
                                 }
-                                note += "Second pass: ${s2.describe()}"
                             }
                         }
+                    } finally {
+                        // Payment apps block themselves while any accessibility service is on.
+                        offNote = if (svc.switchOff()) "Accessibility was switched off again so payment apps keep working. "
+                        else "Switch Cache Cleaner OFF in Accessibility settings so payment apps work. "
                     }
                     methods += "Accessibility"
                 }
@@ -169,6 +176,7 @@ object Cleaner {
                 note += "Turn on the Cache Cleaner accessibility service for a full clean. "
             }
 
+            note += offNote
             if (methods.isEmpty()) {
                 return@withContext Result(false, note.ifBlank { "Nothing could be cleaned." })
             }
